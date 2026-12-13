@@ -16,6 +16,10 @@ updates:
       # Matches the Node.js version in VS Code's extension host.
       - dependency-name: '@types/node'
         update-types: ['version-update:semver-major']
+      # TypeScript 7 drops the compiler API that ts-jest, ts-loader and
+      # typescript-eslint use. Remove this once they support it.
+      - dependency-name: 'typescript'
+        versions: ['>=7']
 
   - package-ecosystem: github-actions
     directory: /
