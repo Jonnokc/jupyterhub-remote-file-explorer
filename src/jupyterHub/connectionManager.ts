@@ -622,6 +622,11 @@ export class ConnectionManager implements vscode.Disposable {
     const action = await vscode.window.showQuickPick(
       [
         { label: '$(plug) Connect', action: 'connect' as const },
+        {
+          label: '$(server) Choose Server',
+          description: 'Pick which running server to use',
+          action: 'server' as const,
+        },
         { label: '$(key) Update Token', action: 'token' as const },
         { label: '$(trash) Forget', action: 'forget' as const },
       ],
@@ -631,6 +636,10 @@ export class ConnectionManager implements vscode.Disposable {
     switch (action?.action) {
       case 'connect':
         await this.connect(profile);
+        break;
+      case 'server':
+        // Without a remembered server, the user is asked when several are running.
+        await this.connect({ ...profile, serverName: undefined });
         break;
       case 'token':
         await this.updateToken(profile);

@@ -415,6 +415,29 @@ describe('ConnectionManager', () => {
       expect(stored()).toHaveLength(1);
     });
 
+    it('lets the user choose a different server for a saved connection', async () => {
+      await saveProfiles({ ...work, serverName: 'gpu' });
+      window.showQuickPick
+        .mockImplementationOnce(async (items: unknown) => (items as unknown[])[0])
+        .mockImplementationOnce(async (items: unknown) =>
+          (items as { action: string }[]).find(item => item.action === 'server')
+        )
+        .mockImplementationOnce(
+          async (items: unknown) => (items as { server: RunningServer }[])[0]
+        );
+      mockConnectResults.push({
+        status: 'chooseServer',
+        username: 'alice',
+        servers: [server('a'), server('gpu')],
+      });
+
+      await manager.manageConnections();
+
+      expect(mockConnections[0].preferred).toBeUndefined();
+      expect(mockConnections[0].server?.name).toBe('a');
+      expect(stored()[0]).toMatchObject({ serverName: 'a' });
+    });
+
     it('updates the token of the active connection', async () => {
       await saveProfiles(work);
       mockConnectResults.push(connected(), connected());

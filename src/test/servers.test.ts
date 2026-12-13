@@ -47,7 +47,7 @@ describe('resolveServer', () => {
     });
   });
 
-  it('prefers the remembered server, then the default one', () => {
+  it('uses the remembered server and asks when it is not running', () => {
     const user = {
       name: 'alice',
       servers: {
@@ -56,8 +56,9 @@ describe('resolveServer', () => {
       },
     };
     expect(resolveServer(hub, user, 'gpu')).toMatchObject({ server: { name: 'gpu' } });
-    expect(resolveServer(hub, user)).toMatchObject({ server: { name: '' } });
-    expect(resolveServer(hub, user, 'stopped')).toMatchObject({ server: { name: '' } });
+    expect(resolveServer(hub, user, '')).toMatchObject({ server: { name: '' } });
+    expect(resolveServer(hub, user)).toMatchObject({ kind: 'choose' });
+    expect(resolveServer(hub, user, 'stopped')).toMatchObject({ kind: 'choose' });
   });
 
   it('asks when several named servers run and none is preferred', () => {

@@ -42,12 +42,14 @@ Your Jupyter server needs to be running. If it isn't, the extension offers to op
 
 If you run more than one server, the extension asks which one to use the first time and remembers the choice for that connection. If only one server is running, it uses that one.
 
+To switch to another server later, run "JupyterHub: Manage Saved Connections", pick the connection and choose **Choose Server**.
+
 ### Managing Saved Connections
 
 1. Open the Command Palette
 2. Run "JupyterHub: Manage Saved Connections"
 3. Select a connection
-4. Choose **Connect**, **Update Token** or **Forget**
+4. Choose **Connect**, **Choose Server**, **Update Token** or **Forget**
 
 ### Credential Management
 

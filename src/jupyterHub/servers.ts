@@ -55,9 +55,9 @@ export function escapeHubPathSegment(value: string): string {
  * subdomains, server URLs point at another host; the API token is not sent
  * there, and the result says so.
  *
- * Order of preference: the server named `preferredName` if it is running, then
- * the only running server, then the default server. With several running
- * servers and no preference, the caller asks the user.
+ * Uses the server named `preferredName` if it is running, or the only running
+ * server. With several running servers and no running preference, the caller
+ * asks the user.
  *
  * @param hubUrl normalised hub base URL, without a trailing slash
  */
@@ -119,7 +119,7 @@ export function resolveServer(
   const byName = (name: string) => running.find(server => server.name === name);
   const chosen =
     (preferredName !== undefined ? byName(preferredName) : undefined) ??
-    (running.length === 1 ? running[0] : byName(''));
+    (running.length === 1 ? running[0] : undefined);
 
   return chosen ? { kind: 'resolved', server: chosen } : { kind: 'choose', servers: running };
 }
