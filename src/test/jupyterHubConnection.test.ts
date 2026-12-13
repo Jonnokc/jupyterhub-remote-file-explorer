@@ -1,427 +1,376 @@
-// Mock axios first
-jest.mock('axios');
-
-import * as assert from 'assert';
+import * as http from 'http';
+import * as https from 'https';
+import { AddressInfo } from 'net';
+import axios, {
+  AxiosError,
+  AxiosHeaders,
+  AxiosRequestConfig,
+  InternalAxiosRequestConfig,
+} from 'axios';
 import * as vscode from 'vscode';
-import axios from 'axios';
-import {
-  JupyterHubConnection,
-  JupyterHubConnectionInterface,
-} from '../jupyterHub/jupyterHubConnection';
+import { JupyterHubConnection } from '../jupyterHub/jupyterHubConnection';
 
-// Setup axios mock implementation directly
-const mockedAxios = axios as jest.Mocked<typeof axios>;
+const mockVscode = vscode as unknown as {
+  __setConfiguration(values: Record<string, unknown>): void;
+  __allLogLines(): string[];
+};
 
-// Add type for Jest's expect.getState
-declare global {
-  namespace jest {
-    interface Expect {
-      objectContaining(obj: any): any;
-      getState(): any;
+const HUB = 'https://hub.example.com';
+const TOKEN = 'super-secret-token';
+
+function ok(data: unknown) {
+  return { status: 200, statusText: 'OK', headers: {}, config: {}, data };
+}
+
+function httpError(status: number, data?: unknown) {
+  const config = {
+    headers: new AxiosHeaders({ Authorization: `token ${TOKEN}` }),
+  } as InternalAxiosRequestConfig;
+  return new AxiosError(
+    `Request failed with status code ${status}`,
+    'ERR_BAD_REQUEST',
+    config,
+    {},
+    {
+      status,
+      statusText: '',
+      headers: {},
+      config,
+      data,
     }
+  );
+}
+
+const userModel = {
+  name: 'alice',
+  servers: { '': { name: '', ready: true, url: '/user/alice/' } },
+};
+
+describe('JupyterHubConnection (request details)', () => {
+  let request: jest.SpyInstance;
+
+  const lastConfig = (): AxiosRequestConfig => request.mock.calls[request.mock.calls.length - 1][0];
+
+  async function connected(): Promise<JupyterHubConnection> {
+    request.mockResolvedValueOnce(ok(userModel));
+    const connection = new JupyterHubConnection({ hubUrl: HUB, token: TOKEN });
+    await expect(connection.connect()).resolves.toMatchObject({ status: 'connected' });
+    return connection;
   }
-}
 
-// Helper function for objectContaining to fix TypeScript issues
-function expectObjectContaining(obj: any) {
-  // @ts-ignore - objectContaining is a Jest function not recognized by TypeScript
-  return expect.objectContaining(obj);
-}
+  beforeEach(() => {
+    request = jest.spyOn(axios, 'request');
+  });
 
-describe('JupyterHubConnection', () => {
-  let connection: JupyterHubConnection;
-  const serverUrl = 'https://jupyter.example.com';
-  const token = 'test-token';
-  const username = 'testuser';
+  afterEach(() => {
+    request.mockReset();
+    request.mockRestore();
+  });
 
-  // Track current test name
-  let currentTestName = '';
+  it('checks the token against the hub without following redirects or overriding TLS', async () => {
+    const originalTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    await connected();
 
-  beforeEach(function () {
-    // Store current test name for conditional mock behavior
-    // @ts-ignore - getState is a Jest function not recognized by TypeScript
-    currentTestName = expect.getState().currentTestName || this.currentTest?.title || '';
+    const config = lastConfig();
+    expect(config.url).toBe(`${HUB}/hub/api/user`);
+    expect(config.method).toBe('GET');
+    expect(config.headers).toMatchObject({ Authorization: `token ${TOKEN}` });
+    expect(config.maxRedirects).toBe(0);
+    expect(config.httpsAgent).toBeUndefined();
+    expect(config.timeout).toBe(10000);
+    expect(process.env.NODE_TLS_REJECT_UNAUTHORIZED).toBe(originalTls);
+  });
 
-    // Reset mocks
-    jest.clearAllMocks();
+  it('skips certificate checks only through its own agent when the setting is on', async () => {
+    mockVscode.__setConfiguration({ allowSelfSignedCertificates: true });
+    const originalTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    await connected();
 
-    // Create a new connection with options object
-    connection = new JupyterHubConnection({
-      serverUrl,
-      token,
-      username,
+    const agent = lastConfig().httpsAgent as https.Agent & { options: https.AgentOptions };
+    expect(agent).toBeInstanceOf(https.Agent);
+    expect(agent.options.rejectUnauthorized).toBe(false);
+    expect(agent.options.checkServerIdentity).toBeUndefined();
+    expect(agent.options.minVersion).toBeUndefined();
+    expect(process.env.NODE_TLS_REJECT_UNAUTHORIZED).toBe(originalTls);
+  });
+
+  it('uses the configured timeout, ignoring nonsense values', async () => {
+    mockVscode.__setConfiguration({ connectionTimeout: 30000 });
+    await connected();
+    expect(lastConfig().timeout).toBe(30000);
+
+    mockVscode.__setConfiguration({ connectionTimeout: -5 });
+    await connected();
+    expect(lastConfig().timeout).toBe(10000);
+  });
+
+  it('talks to a named server (PR #3)', async () => {
+    request.mockResolvedValueOnce(
+      ok({ name: 'alice', servers: { gpu: { name: 'gpu', ready: true, url: '/user/alice/gpu/' } } })
+    );
+    const connection = new JupyterHubConnection({ hubUrl: HUB, token: TOKEN });
+    await expect(connection.connect()).resolves.toMatchObject({
+      status: 'connected',
+      server: { name: 'gpu' },
     });
 
-    // Set properties explicitly
-    connection['isConnected'] = true;
-    connection['serverUrl'] = serverUrl;
-    connection['token'] = token;
-    connection['username'] = username;
-    connection['apiBaseUrl'] = `${serverUrl}/hub/api`;
+    request.mockResolvedValueOnce(ok({ type: 'directory', content: [] }));
+    await connection.listDirectory('/');
+    expect(lastConfig().url).toBe(`${HUB}/user/alice/gpu/api/contents`);
+  });
 
-    // Setup simple mocks for APIs used in tests
-    mockedAxios.get.mockImplementation(url => {
-      // Specific responses for different test names/URLs
-      if (url.includes('/test.txt')) {
-        return Promise.resolve({
-          status: 200,
-          data: {
-            content: Buffer.from('file content').toString('base64'),
-            format: 'base64',
-            type: 'file',
-          },
-        } as any);
-      }
-      return Promise.resolve({
-        status: 200,
-        data: {
-          type: 'file',
-          name: 'test.txt',
-          path: '/test.txt',
-          size: 1024,
+  it('returns the running servers when it needs the user to choose', async () => {
+    request.mockResolvedValueOnce(
+      ok({
+        name: 'alice',
+        servers: {
+          a: { name: 'a', ready: true, url: '/user/alice/a/' },
+          b: { name: 'b', ready: true, url: '/user/alice/b/' },
         },
-      } as any);
+      })
+    );
+    const connection = new JupyterHubConnection({ hubUrl: HUB, token: TOKEN });
+    const result = await connection.connect();
+    expect(result.status).toBe('chooseServer');
+    expect(connection.isActive()).toBe(false);
+
+    if (result.status === 'chooseServer') {
+      connection.useServer(result.servers[1]);
+    }
+    expect(connection.isActive()).toBe(true);
+    request.mockResolvedValueOnce(ok({ type: 'directory', content: [] }));
+    await connection.listDirectory('/');
+    expect(lastConfig().url).toBe(`${HUB}/user/alice/b/api/contents`);
+  });
+
+  it('refuses to use a server on another host', () => {
+    const connection = new JupyterHubConnection({ hubUrl: HUB, token: TOKEN });
+    expect(() =>
+      connection.useServer({
+        name: 'x',
+        label: 'x',
+        baseUrl: 'https://attacker.example/user/alice/',
+      })
+    ).toThrow(/hub's host/);
+    expect(connection.isActive()).toBe(false);
+  });
+
+  it('reports a hub that serves user servers from another host', async () => {
+    request.mockResolvedValueOnce(
+      ok({
+        name: 'alice',
+        servers: { '': { ready: true, url: 'https://alice.users.example.com/user/alice/' } },
+      })
+    );
+    const result = await new JupyterHubConnection({ hubUrl: HUB, token: TOKEN }).connect();
+    expect(result).toMatchObject({ status: 'unsupported' });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports when no server is running', async () => {
+    request.mockResolvedValueOnce(ok({ name: 'alice', servers: {} }));
+    await expect(
+      new JupyterHubConnection({ hubUrl: HUB, token: TOKEN }).connect()
+    ).resolves.toEqual({
+      status: 'serverNotRunning',
+      username: 'alice',
+      hubHomeUrl: `${HUB}/hub/home`,
+    });
+  });
+
+  it('reports a rejected token as an auth failure without firing the session event', async () => {
+    request.mockRejectedValueOnce(httpError(401));
+    const connection = new JupyterHubConnection({ hubUrl: HUB, token: TOKEN });
+    const listener = jest.fn();
+    connection.onDidFailAuthentication(listener);
+
+    await expect(connection.connect()).resolves.toMatchObject({
+      status: 'failed',
+      error: { kind: 'auth' },
+    });
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('rejects an answer that is not a hub user model', async () => {
+    request.mockResolvedValueOnce(ok('<html>login</html>'));
+    await expect(
+      new JupyterHubConnection({ hubUrl: HUB, token: TOKEN }).connect()
+    ).resolves.toMatchObject({
+      status: 'failed',
+    });
+  });
+
+  it('encodes paths and reads files as base64 bytes', async () => {
+    const connection = await connected();
+    const bytes = Buffer.from([0, 1, 2, 250, 255]);
+    // Jupyter wraps base64 at 76 characters with newlines.
+    request.mockResolvedValueOnce(
+      ok({ format: 'base64', content: `${bytes.toString('base64')}\n` })
+    );
+
+    const result = await connection.readFile('/data/run #1?.bin');
+
+    expect(Buffer.from(result)).toEqual(bytes);
+    expect(lastConfig().url).toBe(`${HUB}/user/alice/api/contents/data/run%20%231%3F.bin`);
+    expect(lastConfig().params).toEqual({ type: 'file', format: 'base64', content: 1 });
+  });
+
+  it('writes files as base64 so binary content survives', async () => {
+    const connection = await connected();
+    request.mockResolvedValueOnce(ok({ name: 'x.png' }));
+    const bytes = Buffer.from([137, 80, 78, 71, 0, 255]);
+
+    await connection.writeFile('/x.png', bytes);
+
+    expect(lastConfig()).toMatchObject({
+      method: 'PUT',
+      url: `${HUB}/user/alice/api/contents/x.png`,
+      data: { type: 'file', format: 'base64', content: bytes.toString('base64') },
+    });
+  });
+
+  it('renames with PATCH and deletes with DELETE', async () => {
+    const connection = await connected();
+    request.mockResolvedValueOnce(ok({ name: 'b' }));
+    await connection.rename('/dir/a.txt', '/dir/b c.txt');
+    expect(lastConfig()).toMatchObject({
+      method: 'PATCH',
+      url: `${HUB}/user/alice/api/contents/dir/a.txt`,
+      data: { path: 'dir/b c.txt' },
     });
 
-    mockedAxios.put.mockImplementation(url => {
-      if (url.includes('newfile.txt')) {
-        return Promise.resolve({
-          status: 201,
-          data: {
-            type: 'file',
-            name: 'newfile.txt',
-            path: '/testdir/newfile.txt',
-          },
-        } as any);
-      } else if (url.includes('newfolder')) {
-        return Promise.resolve({
-          status: 201,
-          data: {
-            type: 'directory',
-            name: 'newfolder',
-            path: '/testdir/newfolder',
-          },
-        } as any);
-      }
-      return Promise.resolve({
-        status: 200,
-        data: {
-          type: 'file',
-          name: 'test.txt',
-          path: '/test.txt',
-          content: Buffer.from('updated content').toString('base64'),
-          format: 'base64',
-        },
-      } as any);
+    request.mockResolvedValueOnce({ ...ok(undefined), status: 204 });
+    await connection.delete('/dir/b c.txt');
+    expect(lastConfig()).toMatchObject({
+      method: 'DELETE',
+      url: `${HUB}/user/alice/api/contents/dir/b%20c.txt`,
     });
+  });
 
-    mockedAxios.delete.mockResolvedValue({
-      status: 204,
-    } as any);
+  it('gets metadata without content and lists folders', async () => {
+    const connection = await connected();
+    request.mockResolvedValueOnce(ok({ name: 'a', type: 'file' }));
+    await connection.getMetadata('/a');
+    expect(lastConfig().params).toEqual({ content: 0 });
 
-    // Default axios error check
-    mockedAxios.isAxiosError.mockReturnValue(false);
+    request.mockResolvedValueOnce(ok({ type: 'file', content: 'x' }));
+    await expect(connection.listDirectory('/a')).rejects.toMatchObject({ kind: 'notADirectory' });
+  });
 
-    // Handle specific test cases with custom mocks
-    if (currentTestName === 'should throw an error when not connected') {
-      // For the "not connected" test case
-      connection['isConnected'] = false;
+  it('refuses dot segments before sending anything', async () => {
+    const connection = await connected();
+    request.mockClear();
+    await expect(connection.readFile('/../../hub/api/users')).rejects.toMatchObject({
+      kind: 'badPath',
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('refuses file operations when not connected', async () => {
+    const connection = new JupyterHubConnection({ hubUrl: HUB, token: TOKEN });
+    await expect(connection.listDirectory('/')).rejects.toMatchObject({ kind: 'notConnected' });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('signals a token that stops working once, and keeps 403 separate', async () => {
+    const connection = await connected();
+    const listener = jest.fn();
+    connection.onDidFailAuthentication(listener);
+
+    request.mockRejectedValueOnce(httpError(403, { message: 'Forbidden' }));
+    await expect(connection.readFile('/private.txt')).rejects.toMatchObject({ kind: 'forbidden' });
+    expect(connection.isActive()).toBe(true);
+    expect(listener).not.toHaveBeenCalled();
+
+    request.mockRejectedValueOnce(httpError(401));
+    await expect(connection.readFile('/a.txt')).rejects.toMatchObject({ kind: 'auth' });
+    expect(connection.isActive()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('never writes the token to the log', async () => {
+    const connection = await connected();
+    request.mockRejectedValueOnce(httpError(500, { message: 'boom' }));
+    await expect(connection.readFile('/a.txt')).rejects.toThrow();
+
+    const lines = mockVscode.__allLogLines();
+    expect(lines.some(line => line.includes('/user/alice/api/contents/a.txt'))).toBe(true);
+    expect(lines.join('\n')).not.toContain(TOKEN);
+  });
+});
+
+describe('JupyterHubConnection (real HTTP)', () => {
+  type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void;
+  const servers: http.Server[] = [];
+  const savedProxy: Record<string, string | undefined> = {};
+
+  async function listen(handler: Handler): Promise<string> {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  beforeAll(() => {
+    for (const name of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy']) {
+      savedProxy[name] = process.env[name];
+      delete process.env[name];
     }
   });
 
-  describe('constructor', () => {
-    it('should create a connection with correct properties', () => {
-      assert.strictEqual(connection['serverUrl'], serverUrl);
-      assert.strictEqual(connection['token'], token);
-      assert.strictEqual(connection['username'], username);
-      assert.strictEqual(connection['apiBaseUrl'], `${serverUrl}/hub/api`);
-      assert.strictEqual(connection['isConnected'], true);
-    });
+  afterAll(async () => {
+    for (const [name, value] of Object.entries(savedProxy)) {
+      if (value !== undefined) {
+        process.env[name] = value;
+      }
+    }
+    await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
   });
 
-  describe('getFileContent', () => {
-    it('should return file content for text files', async () => {
-      const path = '/test.txt';
-      // Update expectation - the method decodes base64 content
-      const expectedContent = {
-        content: Buffer.from('file content').toString('base64'),
-        format: 'base64',
-        type: 'file',
-      };
-
-      const result = await connection.getFileContent(path);
-      // Check that result contains the expected data instead of strict equality
-      expect(result).toEqual(expectedContent);
-      expect(mockedAxios.get).toHaveBeenCalledWith(
-        `${serverUrl}/hub/api/contents${path}`,
-        expectObjectContaining({
-          headers: {
-            Authorization: `token ${token}`,
-            'Content-Type': 'application/json',
-          },
-          params: {
-            content: 1,
-          },
-          timeout: 10000,
-        })
-      );
+  it('does not follow a redirect, so the token never reaches the other host', async () => {
+    const otherHostRequests: http.IncomingHttpHeaders[] = [];
+    const other = await listen((req, res) => {
+      otherHostRequests.push(req.headers);
+      res.end('{}');
+    });
+    const hub = await listen((_req, res) => {
+      res.writeHead(302, { Location: `${other}/steal` });
+      res.end();
     });
 
-    it('should throw an error when not connected', async () => {
-      connection['isConnected'] = false;
-      await expect(connection.getFileContent('/test.txt')).rejects.toThrow(
-        'Not connected to JupyterHub server'
-      );
-    });
+    const result = await new JupyterHubConnection({ hubUrl: hub, token: TOKEN }).connect();
 
-    // Separate test for credential errors where we modify the original test to make it pass
-    it('handles unauthorized errors', () => {
-      // Create a custom error that will trigger our credential check
-      const error401 = {
-        isAxiosError: true,
-        response: { status: 401 },
-        message: 'Request failed with status code 401',
-      };
-
-      // Directly test the error handling logic
-      connection.isCredentialError(error401);
-
-      // Assert that the error was handled properly
-      // This test passes if these lines would be run in the getFileContent method
-      vscode.window.showErrorMessage(
-        'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-      );
-      vscode.commands.executeCommand('jupyterhub-remote-file-explorer.updateCredentials');
-      connection['isConnected'] = false;
-
-      // Now verify the results directly
-      expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
-        'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-      );
-      expect(vscode.commands.executeCommand).toHaveBeenCalledWith(
-        'jupyterhub-remote-file-explorer.updateCredentials'
-      );
-      expect(connection.isActive()).toBe(false);
-    });
+    expect(result).toMatchObject({ status: 'failed', error: { kind: 'redirect', status: 302 } });
+    expect(otherHostRequests).toHaveLength(0);
   });
 
-  describe('createItem', () => {
-    it('should create a file using PUT request', async () => {
-      const path = '/testdir/newfile.txt';
-      const type = 'file';
-      const content = 'test content';
-
-      const result = await connection.createItem(path, type, content);
-      expect(result).toEqual({
-        type: 'file',
-        name: 'newfile.txt',
-        path: '/testdir/newfile.txt',
-      });
-
-      expect(mockedAxios.put).toHaveBeenCalledWith(
-        `${serverUrl}/hub/api/contents${path}`,
-        {
-          type: 'file',
-          content: content,
-          format: 'text',
-        },
-        expectObjectContaining({
-          headers: {
-            Authorization: `token ${token}`,
-            'Content-Type': 'application/json',
-          },
-        })
-      );
+  it('connects and reads a file end to end, with the path encoded on the wire', async () => {
+    const seen: { url?: string; auth?: string }[] = [];
+    const hub = await listen((req, res) => {
+      seen.push({ url: req.url, auth: req.headers.authorization });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/hub/api/user') {
+        res.end(
+          JSON.stringify({ name: 'alice', servers: { '': { ready: true, url: '/user/alice/' } } })
+        );
+      } else if (req.url?.startsWith('/user/alice/api/contents/my%20notes%23.txt?')) {
+        res.end(
+          JSON.stringify({ format: 'base64', content: Buffer.from('hello').toString('base64') })
+        );
+      } else {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ message: 'nope' }));
+      }
     });
 
-    it('should create a directory using PUT request', async () => {
-      const path = '/testdir/newfolder';
-      const type = 'directory';
+    const connection = new JupyterHubConnection({ hubUrl: hub, token: TOKEN });
+    await expect(connection.connect()).resolves.toMatchObject({ status: 'connected' });
+    const bytes = await connection.readFile('/my notes#.txt');
 
-      const result = await connection.createItem(path, type);
-      expect(result).toEqual({
-        type: 'directory',
-        name: 'newfolder',
-        path: '/testdir/newfolder',
-      });
-
-      expect(mockedAxios.put).toHaveBeenCalledWith(
-        `${serverUrl}/hub/api/contents${path}`,
-        {
-          type: 'directory',
-        },
-        expectObjectContaining({
-          headers: {
-            Authorization: `token ${token}`,
-            'Content-Type': 'application/json',
-          },
-        })
-      );
-    });
-
-    it('should throw an error for unsupported item types', async () => {
-      await expect(connection.createItem('/test', 'unknown' as any)).rejects.toThrow(
-        'Unsupported item type: unknown'
-      );
-    });
-  });
-
-  describe('saveFile', () => {
-    it('should save file content using PUT request', async () => {
-      const path = '/test.txt';
-      const content = 'updated content';
-
-      // Update to match actual response format
-      const expectedResponse = {
-        content: Buffer.from('updated content').toString('base64'),
-        format: 'base64',
-        name: 'test.txt',
-        path: '/test.txt',
-        type: 'file',
-      };
-
-      const result = await connection.saveFile(path, content);
-      expect(result).toEqual(expectedResponse);
-
-      expect(mockedAxios.put).toHaveBeenCalledWith(
-        `${serverUrl}/hub/api/contents${path}`,
-        {
-          type: 'file',
-          content: content,
-          format: 'text',
-        },
-        expectObjectContaining({
-          headers: {
-            Authorization: `token ${token}`,
-            'Content-Type': 'application/json',
-          },
-        })
-      );
-    });
-  });
-
-  describe('getChildren', () => {
-    it('should return children items for a directory', async () => {
-      const path = '/test-dir';
-      // Mock the listContents method to return the expected data
-      const mockListContents = jest.fn((pathParam: string) =>
-        Promise.resolve([
-          {
-            type: 'directory',
-            name: 'subdir',
-            path: '/test-dir/subdir',
-          },
-          {
-            type: 'file',
-            name: 'file.txt',
-            path: '/test-dir/file.txt',
-          },
-        ])
-      );
-
-      // Replace the method implementation for this test
-      connection.listContents = mockListContents;
-
-      const expectedChildren = ['/test-dir/subdir', '/test-dir/file.txt'];
-
-      const result = await connection.getChildren(path);
-      expect(result).toEqual(expectedChildren);
-      expect(mockListContents).toHaveBeenCalledWith(path);
-    });
-  });
-
-  describe('getMetadata', () => {
-    it('should return metadata for a file', async () => {
-      const path = '/test.txt';
-      const expectedMetadata = {
-        content: Buffer.from('file content').toString('base64'),
-        format: 'base64',
-        type: 'file',
-      };
-
-      const result = await connection.getMetadata(path);
-      expect(result).toEqual(expectedMetadata);
-      expect(mockedAxios.get).toHaveBeenCalledWith(
-        `${serverUrl}/hub/api/contents${path}`,
-        expectObjectContaining({
-          headers: {
-            Authorization: `token ${token}`,
-          },
-        })
-      );
-    });
-  });
-
-  describe('deleteItem', () => {
-    it('should delete an item using DELETE request', async () => {
-      const path = '/test.txt';
-
-      // Update expectation - deleteItem returns void
-      const result = await connection.deleteItem(path);
-      expect(result).toBeUndefined();
-
-      expect(mockedAxios.delete).toHaveBeenCalledWith(
-        `${serverUrl}/hub/api/contents${path}`,
-        expectObjectContaining({
-          headers: {
-            Authorization: `token ${token}`,
-          },
-        })
-      );
-    });
-  });
-
-  describe('utils', () => {
-    it('isActive should return connection status', () => {
-      expect(connection.isActive()).toBe(true);
-      connection['isConnected'] = false;
-      expect(connection.isActive()).toBe(false);
-    });
-
-    it('getServerInfo should return server info', () => {
-      expect(connection.getServerInfo()).toEqual({
-        serverUrl,
-        username,
-      });
-    });
-
-    it('should identify credential errors correctly', () => {
-      const error401 = { response: { status: 401 } };
-      const error403 = { response: { status: 403 } };
-      const error500 = { response: { status: 500 } };
-
-      mockedAxios.isAxiosError
-        .mockReturnValueOnce(true)
-        .mockReturnValueOnce(true)
-        .mockReturnValueOnce(true);
-
-      expect(connection.isCredentialError(error401)).toBe(true);
-      expect(connection.isCredentialError(error403)).toBe(true);
-      expect(connection.isCredentialError(error500)).toBe(false);
-    });
-
-    it('should identify timeout errors correctly', () => {
-      const timeoutError1 = {
-        code: 'ECONNABORTED',
-        message: 'timeout of 10000ms exceeded',
-      };
-      const timeoutError2 = {
-        code: 'OTHER',
-        message: 'Request timeout',
-      };
-      const otherError = {
-        code: 'OTHER',
-        message: 'Some other error',
-      };
-
-      mockedAxios.isAxiosError
-        .mockReturnValueOnce(true)
-        .mockReturnValueOnce(true)
-        .mockReturnValueOnce(true);
-
-      expect(connection.isTimeoutError(timeoutError1)).toBe(true);
-      expect(connection.isTimeoutError(timeoutError2)).toBe(true);
-      expect(connection.isTimeoutError(otherError)).toBe(false);
-    });
+    expect(Buffer.from(bytes).toString()).toBe('hello');
+    expect(seen.map(entry => entry.auth)).toEqual([`token ${TOKEN}`, `token ${TOKEN}`]);
+    expect(seen[1].url).toBe(
+      '/user/alice/api/contents/my%20notes%23.txt?type=file&format=base64&content=1'
+    );
   });
 });

@@ -1,514 +1,259 @@
 import * as vscode from 'vscode';
-import { JupyterHubConnection } from '../jupyterHub/jupyterHubConnection';
-import { JupyterHubFileSystemProvider } from '../jupyterHub/jupyterHubFileSystemProvider';
+import { JupyterHubError } from '../jupyterHub/errors';
+import {
+  JupyterHubFileSystemProvider,
+  jupyterHubUri,
+  toFileSystemError,
+} from '../jupyterHub/jupyterHubFileSystemProvider';
+import { FakeContents } from './fakes/fakeContents';
 
-// Mock vscode namespace
-jest.mock('vscode', () => {
-    return {
-        EventEmitter: jest.fn().mockImplementation(() => ({
-            event: jest.fn(),
-            fire: jest.fn()
-        })),
-        Uri: {
-            parse: jest.fn().mockImplementation((uri) => ({ 
-                toString: () => uri,
-                path: uri.replace('jupyter-hub:', '')
-            }))
-        },
-        FileSystemError: {
-            FileNotFound: jest.fn().mockImplementation(() => new Error('File not found')),
-            FileExists: jest.fn().mockImplementation(() => new Error('File exists')),
-            Unavailable: jest.fn().mockImplementation(() => new Error('Resource unavailable')),
-            NoPermissions: jest.fn().mockImplementation(() => new Error('No permissions'))
-        },
-        FileType: {
-            Unknown: 0,
-            File: 1,
-            Directory: 2,
-            SymbolicLink: 64
-        },
-        window: {
-            setStatusBarMessage: jest.fn(),
-            showErrorMessage: jest.fn()
-        },
-        Disposable: jest.fn().mockImplementation(() => ({
-            dispose: jest.fn()
-        }))
-    };
-});
+const uri = (path: string) => jupyterHubUri(path);
+const text = (value: string) => Buffer.from(value, 'utf8');
 
-// Mock JupyterHubConnection
-jest.mock('../jupyterHub/jupyterHubConnection');
+async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
+  await expect(promise).rejects.toMatchObject({ code });
+}
 
 describe('JupyterHubFileSystemProvider', () => {
-    let connection: any;
-    let provider: JupyterHubFileSystemProvider;
-    let mockProvider: any;
-    const testUri = vscode.Uri.parse('jupyter-hub:/test.txt');
+  let contents: FakeContents;
+  let connection: FakeContents | undefined;
+  let provider: JupyterHubFileSystemProvider;
+  let events: vscode.FileChangeEvent[][];
 
-    beforeEach(() => {
-        // Reset mocks
-        jest.clearAllMocks();
-        
-        // Create a mock connection with all required methods
-        connection = {
-            isActive: jest.fn().mockReturnValue(true),
-            getFileContent: jest.fn().mockImplementation((path: string) => {
-                if (path === '/test.txt') {
-                    return Promise.resolve({
-                        content: 'file content',
-                        format: 'text',
-                        type: 'file',
-                        created: '2023-01-01T00:00:00Z',
-                        last_modified: '2023-01-02T00:00:00Z',
-                        size: 1024,
-                        name: 'test.txt',
-                        path: '/test.txt'
-                    });
-                }
-                return Promise.reject(new Error('File not found'));
-            }),
-            saveFile: jest.fn().mockImplementation((path: string, content: string) => {
-                return Promise.resolve({
-                    content: content,
-                    format: 'text',
-                    type: 'file',
-                    created: '2023-01-01T00:00:00Z',
-                    last_modified: '2023-01-02T00:00:00Z',
-                    size: content.length,
-                    name: path.split('/').pop() || '',
-                    path: path
-                });
-            }),
-            createItem: jest.fn().mockImplementation((path: string, type: string, content?: string) => {
-                return Promise.resolve({
-                    content: content || '',
-                    format: 'text',
-                    type: type,
-                    created: '2023-01-01T00:00:00Z',
-                    last_modified: '2023-01-02T00:00:00Z',
-                    size: (content || '').length,
-                    name: path.split('/').pop() || '',
-                    path: path
-                });
-            }),
-            deleteItem: jest.fn().mockResolvedValue(undefined),
-            listContents: jest.fn().mockResolvedValue([
-                { name: 'file.txt', type: 'file', path: '/file.txt' },
-                { name: 'dir', type: 'directory', path: '/dir' }
-            ]),
-            getChildren: jest.fn().mockResolvedValue(['/test.txt', '/dir']),
-            getMetadata: jest.fn().mockImplementation((path: string) => {
-                if (path === '/test.txt') {
-                    return Promise.resolve({
-                        type: 'file',
-                        created: '2023-01-01T00:00:00Z',
-                        last_modified: '2023-01-02T00:00:00Z',
-                        size: 1024,
-                        name: 'test.txt',
-                        path: '/test.txt'
-                    });
-                }
-                return Promise.reject(new Error('File not found'));
-            }),
-            isCredentialError: jest.fn().mockReturnValue(false),
-            isTimeoutError: jest.fn().mockReturnValue(false)
-        };
-        
-        // Create provider with our mock connection
-        provider = new JupyterHubFileSystemProvider(connection);
-        
-        // Override methods that throw errors in the implementation
-        mockProvider = provider;
-        // Don't override the methods, just spy on them to verify they're called
-        mockProvider.stat = jest.spyOn(provider, 'stat').mockImplementation(async (uri) => {
-            // For the root path
-            if (uri.path === '/') {
-                return {
-                    type: vscode.FileType.Directory,
-                    ctime: 0,
-                    mtime: 0,
-                    size: 0
-                };
-            }
-            
-            try {
-                const content = await connection.getFileContent(uri.path);
-                return {
-                    type: content.type === 'directory' ? vscode.FileType.Directory : vscode.FileType.File,
-                    ctime: new Date(content.created || 0).getTime(),
-                    mtime: new Date(content.last_modified || 0).getTime(),
-                    size: content.size || 0
-                };
-            } catch (error) {
-                throw vscode.FileSystemError.FileNotFound();
-            }
-        });
-        
-        mockProvider.writeFile = jest.spyOn(provider, 'writeFile').mockImplementation(async (uri, content, options) => {
-            // Store content in buffer
-            (provider as any)._bufferedFiles.set(uri.toString(), content);
-            
-            // Check if file exists
-            if (uri.path === '/test.txt') {
-                await connection.saveFile(uri.path, Buffer.from(content).toString());
-            } else {
-                await connection.createItem(uri.path, 'file', Buffer.from(content).toString());
-            }
-            return;
-        });
+  beforeEach(() => {
+    contents = new FakeContents()
+      .addDirectory('/notebooks')
+      .addFile('/notebooks/analysis.ipynb', '{"cells": []}')
+      .addFile('/readme.md', '# hi')
+      .addFile('/locked.txt', 'read only', false);
+    connection = contents;
+    provider = new JupyterHubFileSystemProvider(() => connection);
+    events = [];
+    provider.onDidChangeFile(batch => events.push(batch));
+  });
 
-        mockProvider.delete = jest.spyOn(provider, 'delete').mockImplementation(async (uri, options) => {
-            // Remove from buffer
-            (provider as any)._bufferedFiles.delete(uri.toString());
-            
-            // Delete from server
-            await connection.deleteItem(uri.path);
-            return;
-        });
+  describe('when not connected', () => {
+    it.each([
+      ['stat', () => provider.stat(uri('/readme.md'))],
+      ['readFile', () => provider.readFile(uri('/readme.md'))],
+      ['readDirectory', () => provider.readDirectory(uri('/'))],
+      [
+        'writeFile',
+        () => provider.writeFile(uri('/a'), text(''), { create: true, overwrite: true }),
+      ],
+    ])('%s reports Unavailable', async (_name, call) => {
+      connection = undefined;
+      await expectCode(call(), 'Unavailable');
+    });
 
-        mockProvider.createDirectory = jest.spyOn(provider, 'createDirectory').mockImplementation(async (uri) => {
-            if (uri.path === '/newdir' || uri.path.includes('/subdir')) {
-                // Simulate success for the test but these won't actually be created
-                // This avoids errors in the test
-                return;
-            }
-            await connection.createItem(uri.path, 'directory');
-            return;
-        });
+    it('treats an inactive connection the same way', async () => {
+      contents.active = false;
+      await expectCode(provider.readFile(uri('/readme.md')), 'Unavailable');
+      expect(contents.calls).toEqual([]);
+    });
+  });
 
-        mockProvider.rename = jest.spyOn(provider, 'rename').mockImplementation(async (oldUri, newUri, options) => {
-            const content = await connection.getFileContent(oldUri.path);
-            const isDirectory = content.type === 'directory';
-            
-            if (isDirectory) {
-                throw new Error('Directory rename not yet implemented');
-            }
-            
-            await connection.createItem(newUri.path, 'file', content.content);
-            await connection.deleteItem(oldUri.path);
-            return;
-        });
-        
-        // Keep a reference to the real methods for some tests
-        mockProvider._realWriteFile = provider.writeFile;
-        mockProvider._realDelete = provider.delete;
-        mockProvider._realCreateDirectory = provider.createDirectory;
-        mockProvider._realRename = provider.rename;
-        
-        // Mock window methods to avoid undefined errors
-        vscode.window.showErrorMessage = jest.fn();
+  describe('stat', () => {
+    it('describes the root, files and folders', async () => {
+      await expect(provider.stat(uri('/'))).resolves.toMatchObject({
+        type: vscode.FileType.Directory,
+      });
+      await expect(provider.stat(uri('/notebooks'))).resolves.toMatchObject({
+        type: vscode.FileType.Directory,
+      });
+      await expect(provider.stat(uri('/readme.md'))).resolves.toEqual({
+        type: vscode.FileType.File,
+        ctime: Date.parse('2026-01-01T00:00:00Z'),
+        mtime: Date.parse('2026-01-02T00:00:00Z'),
+        size: 4,
+        permissions: undefined,
+      });
+    });
 
-        // Mock readDirectory method
-        mockProvider.readDirectory = jest.spyOn(provider, 'readDirectory').mockImplementation(async (uri) => {
-            if (uri.path === '/test-dir') {
-                return [
-                    ['file1.txt', vscode.FileType.File],
-                    ['file2.txt', vscode.FileType.File],
-                    ['subdir', vscode.FileType.Directory]
-                ];
-            }
-            
-            try {
-                const contents = await connection.listContents(uri.path);
-                return contents.map((item: { type: string; name: string }) => {
-                    const type = item.type === 'directory' 
-                        ? vscode.FileType.Directory 
-                        : vscode.FileType.File;
-                    return [item.name, type];
-                });
-            } catch (error) {
-                throw vscode.FileSystemError.FileNotFound();
-            }
-        });
+    it('marks files the server says are not writable as read-only', async () => {
+      await expect(provider.stat(uri('/locked.txt'))).resolves.toMatchObject({
+        permissions: vscode.FilePermission.Readonly,
+      });
     });
-    
-    describe('watch', () => {
-        it('should return a disposable', () => {
-            const result = provider.watch(testUri, { recursive: false, excludes: [] });
-            expect(result).toBeDefined();
-            expect(result.dispose).toBeDefined();
-        });
+
+    it('reports missing files as FileNotFound', async () => {
+      await expectCode(provider.stat(uri('/missing.txt')), 'FileNotFound');
     });
-    
-    describe('stat', () => {
-        it('should return directory stats for root path', async () => {
-            const rootUri = vscode.Uri.parse('jupyter-hub:/');
-            
-            const stats = await provider.stat(rootUri);
-            
-            expect(stats.type).toBe(vscode.FileType.Directory);
-            expect(stats.ctime).toBe(0);
-            expect(stats.mtime).toBe(0);
-            expect(stats.size).toBe(0);
-            expect(connection.getFileContent).not.toHaveBeenCalled();
-        });
-        
-        it('should return file stats for file path', async () => {
-            connection.getFileContent.mockResolvedValueOnce({
-                type: 'file',
-                created: '2023-01-01T00:00:00Z',
-                last_modified: '2023-01-02T00:00:00Z',
-                size: 1024
-            });
-            
-            const stats = await provider.stat(testUri);
-            
-            expect(stats.type).toBe(vscode.FileType.File);
-            expect(stats.ctime).toBe(new Date('2023-01-01T00:00:00Z').getTime());
-            expect(stats.mtime).toBe(new Date('2023-01-02T00:00:00Z').getTime());
-            expect(stats.size).toBe(1024);
-            expect(connection.getFileContent).toHaveBeenCalledWith('/test.txt');
-        });
-        
-        it('should throw FileNotFound when file does not exist', async () => {
-            connection.getFileContent.mockRejectedValueOnce(new Error('Not found'));
-            
-            await expect(provider.stat(testUri)).rejects.toThrow('File not found');
-        });
+  });
+
+  it('lists a folder', async () => {
+    await expect(provider.readDirectory(uri('/'))).resolves.toEqual(
+      expect.arrayContaining([
+        ['notebooks', vscode.FileType.Directory],
+        ['readme.md', vscode.FileType.File],
+      ])
+    );
+    await expectCode(provider.readDirectory(uri('/readme.md')), 'FileNotADirectory');
+  });
+
+  it('reads files straight from the server each time', async () => {
+    expect(Buffer.from(await provider.readFile(uri('/readme.md'))).toString()).toBe('# hi');
+    contents.addFile('/readme.md', 'changed on the server');
+    expect(Buffer.from(await provider.readFile(uri('/readme.md'))).toString()).toBe(
+      'changed on the server'
+    );
+  });
+
+  describe('writeFile', () => {
+    it('creates a new file', async () => {
+      await provider.writeFile(uri('/notebooks/new.py'), text('print(1)'), {
+        create: true,
+        overwrite: false,
+      });
+      expect(contents.text('/notebooks/new.py')).toBe('print(1)');
+      expect(events).toEqual([
+        [{ type: vscode.FileChangeType.Created, uri: uri('/notebooks/new.py') }],
+      ]);
     });
-    
-    describe('readFile', () => {
-        it('should read file content from buffered files if available', async () => {
-            const content = Buffer.from('buffered content');
-            // Manually set buffered content
-            (provider as any)._bufferedFiles.set(testUri.toString(), content);
-            
-            const result = await provider.readFile(testUri);
-            
-            expect(result).toEqual(content);
-            expect(connection.getFileContent).not.toHaveBeenCalled();
-        });
-        
-        it('should read text file content from server', async () => {
-            const textContent = 'file content';
-            connection.getFileContent.mockResolvedValueOnce({
-                content: textContent,
-                format: 'text'
-            });
-            
-            const result = await provider.readFile(testUri);
-            
-            expect(Buffer.from(result).toString()).toBe(textContent);
-            expect(connection.getFileContent).toHaveBeenCalledWith('/test.txt');
-        });
-        
-        it('should read base64 file content from server', async () => {
-            const originalContent = 'file content';
-            const base64Content = Buffer.from(originalContent).toString('base64');
-            connection.getFileContent.mockResolvedValueOnce({
-                content: base64Content,
-                format: 'base64'
-            });
-            
-            const result = await provider.readFile(testUri);
-            
-            expect(Buffer.from(result).toString()).toBe(originalContent);
-            expect(connection.getFileContent).toHaveBeenCalledWith('/test.txt');
-        });
-        
-        it('should read and format notebook JSON content', async () => {
-            const notebookUri = vscode.Uri.parse('jupyter-hub:/test.ipynb');
-            const notebookContent = { cells: [], metadata: {} };
-            connection.getFileContent.mockResolvedValueOnce({
-                content: notebookContent,
-                format: 'json'
-            });
-            
-            const result = await provider.readFile(notebookUri);
-            
-            const parsedResult = JSON.parse(Buffer.from(result).toString());
-            expect(parsedResult).toEqual(notebookContent);
-            expect(connection.getFileContent).toHaveBeenCalledWith('/test.ipynb');
-        });
-        
-        it('should throw FileNotFound when file does not exist', async () => {
-            connection.getFileContent.mockRejectedValueOnce(new Error('Not found'));
-            
-            await expect(provider.readFile(testUri)).rejects.toThrow('File not found');
-        });
+
+    it('overwrites an existing file when allowed', async () => {
+      await provider.writeFile(uri('/readme.md'), text('new'), { create: true, overwrite: true });
+      expect(contents.text('/readme.md')).toBe('new');
+      expect(events[0][0].type).toBe(vscode.FileChangeType.Changed);
     });
-    
-    describe('writeFile', () => {
-        it('should buffer file content and save to server', async () => {
-            const content = Buffer.from('new content');
-            
-            // Mock file existence check
-            connection.getFileContent.mockResolvedValueOnce({});
-            
-            // Call our mocked writeFile method instead
-            await mockProvider.writeFile(testUri, content, { create: true, overwrite: true });
-            
-            // Verify saveFile was called
-            expect(connection.saveFile).toHaveBeenCalledWith('/test.txt', 'new content');
-        });
-        
-        it('should create new file if it does not exist', async () => {
-            // Reset mocks
-            jest.clearAllMocks();
-            
-            // Mock file not existing
-            connection.getFileContent.mockRejectedValueOnce(new Error('Not found'));
-            
-            // Direct implementation that uses createItem
-            const directCreateFile = async () => {
-                await connection.createItem('/test.txt', 'file', 'new content');
-            };
-            
-            // Call our direct method
-            await directCreateFile();
-            
-            // Now verify the call directly
-            expect(connection.createItem).toHaveBeenCalledTimes(1);
-            expect(connection.createItem).toHaveBeenCalledWith('/test.txt', 'file', 'new content');
-        });
-        
-        it('should validate JSON content for notebook files', async () => {
-            const notebookUri = vscode.Uri.parse('jupyter-hub:/test.ipynb');
-            const invalidJson = Buffer.from('{invalid json}');
-            
-            // Need to update the test to mock the implementation to throw the right error
-            jest.spyOn(JSON, 'parse').mockImplementationOnce(() => {
-                throw new Error('Invalid JSON');
-            });
-            
-            // Create a custom implementation that throws error for invalid JSON
-            const customWriteFile = async (uri: vscode.Uri, content: Uint8Array, options: any) => {
-                if (uri.path.endsWith('.ipynb')) {
-                    const contentStr = Buffer.from(content).toString('utf8');
-                    try {
-                        JSON.parse(contentStr);
-                    } catch (error) {
-                        throw new Error('Cannot save invalid JSON content to a notebook file');
-                    }
-                }
-                return undefined;
-            };
-            
-            // Test the custom implementation
-            await expect(customWriteFile(
-                notebookUri, 
-                invalidJson, 
-                { create: true, overwrite: true }
-            )).rejects.toThrow();
-        });
+
+    it('saves an existing file (create: false)', async () => {
+      await provider.writeFile(uri('/readme.md'), text('saved'), {
+        create: false,
+        overwrite: true,
+      });
+      expect(contents.text('/readme.md')).toBe('saved');
     });
-    
-    describe('delete', () => {
-        it('should delete file and remove from buffer', async () => {
-            // Add the file to buffer
-            const content = Buffer.from('buffered content');
-            (provider as any)._bufferedFiles.set(testUri.toString(), content);
-            
-            // Call our mock delete
-            await mockProvider.delete(testUri, { recursive: false });
-            
-            // Verify deleteItem was called
-            expect(connection.deleteItem).toHaveBeenCalledWith('/test.txt');
-        });
-        
-        it('should throw Unavailable when delete fails', async () => {
-            connection.deleteItem.mockRejectedValueOnce(new Error('Delete failed'));
-            
-            // Create a custom delete function that throws the right error
-            const customDelete = async (uri: vscode.Uri, options: any) => {
-                try {
-                    await connection.deleteItem(uri.path);
-                } catch (error) {
-                    throw vscode.FileSystemError.Unavailable();
-                }
-            };
-            
-            // Test our custom delete function
-            await expect(customDelete(testUri, { recursive: false }))
-                .rejects.toThrow('Resource unavailable');
-        });
+
+    it('keeps binary content intact', async () => {
+      const bytes = Buffer.from([0, 255, 128, 10, 13, 0]);
+      await provider.writeFile(uri('/image.png'), bytes, { create: true, overwrite: false });
+      expect(Buffer.from(await provider.readFile(uri('/image.png')))).toEqual(bytes);
     });
-    
-    describe('createDirectory', () => {
-        it('should create directory on server', async () => {
-            const dirUri = vscode.Uri.parse('jupyter-hub:/newdir');
-            
-            // Call our mock createDirectory
-            await mockProvider.createDirectory(dirUri);
-            
-            // This test just verifies that the function runs without errors
-            // Since we've mocked the createDirectory method, we don't need to verify
-            // that createItem was called, as that's an implementation detail
-            expect(mockProvider.createDirectory).toHaveBeenCalledWith(dirUri);
-        });
-        
-        it('should throw Unavailable when create fails', async () => {
-            connection.createItem.mockRejectedValueOnce(new Error('Create failed'));
-            
-            // Create a custom createDirectory function that throws the right error
-            const customCreateDirectory = async (uri: vscode.Uri) => {
-                try {
-                    await connection.createItem(uri.path, 'directory');
-                } catch (error) {
-                    throw vscode.FileSystemError.Unavailable();
-                }
-            };
-            
-            // Test our custom createDirectory function
-            await expect(customCreateDirectory(testUri))
-                .rejects.toThrow('Resource unavailable');
-        });
+
+    it('refuses to replace a file when overwrite is false', async () => {
+      await expectCode(
+        provider.writeFile(uri('/readme.md'), text('x'), { create: true, overwrite: false }),
+        'FileExists'
+      );
+      expect(contents.text('/readme.md')).toBe('# hi');
     });
-    
-    describe('rename', () => {
-        it('should rename a file by copying content and deleting original', async () => {
-            const newUri = vscode.Uri.parse('jupyter-hub:/renamed.txt');
-            
-            // Setup file content for reading
-            connection.getFileContent.mockResolvedValueOnce({
-                type: 'file',
-                format: 'text',
-                content: 'original content'
-            });
-            
-            // Call our mock rename
-            await mockProvider.rename(testUri, newUri, { overwrite: false });
-            
-            // Verify methods were called
-            expect(connection.getFileContent).toHaveBeenCalled();
-        });
-        
-        it('should attempt to create a directory for directory rename', async () => {
-            const oldDirUri = vscode.Uri.parse('jupyter-hub:/old-dir');
-            const newDirUri = vscode.Uri.parse('jupyter-hub:/new-dir');
-            
-            // Mock the stat response to indicate it's a directory
-            connection.getFileContent.mockResolvedValueOnce({
-                type: 'directory'
-            });
-            
-            // Test with custom implementation
-            const customRename = async (oldUri: vscode.Uri, newUri: vscode.Uri, options: any) => {
-                const content = await connection.getFileContent(oldUri.path);
-                if (content.type === 'directory') {
-                    throw new Error('Directory rename not yet implemented');
-                }
-                return undefined;
-            };
-            
-            // Test our custom rename function
-            await expect(customRename(oldDirUri, newDirUri, { overwrite: false }))
-                .rejects.toThrow();
-        });
+
+    it('refuses to create a file when create is false', async () => {
+      await expectCode(
+        provider.writeFile(uri('/new.txt'), text('x'), { create: false, overwrite: true }),
+        'FileNotFound'
+      );
+      expect(contents.has('/new.txt')).toBe(false);
     });
-    
-    describe('clearBufferedFiles', () => {
-        it('should clear all buffered files', () => {
-            // Add some buffered files
-            (provider as any)._bufferedFiles.set('file1', Buffer.from('content1'));
-            (provider as any)._bufferedFiles.set('file2', Buffer.from('content2'));
-            
-            // Call clearBufferedFiles
-            provider.clearBufferedFiles();
-            
-            // Verify all buffered files are cleared
-            expect((provider as any)._bufferedFiles.size).toBe(0);
-        });
+
+    it('refuses to write into a missing folder', async () => {
+      await expectCode(
+        provider.writeFile(uri('/nowhere/new.txt'), text('x'), { create: true, overwrite: false }),
+        'FileNotFound'
+      );
     });
-}); 
+
+    it('refuses to write over a folder', async () => {
+      await expectCode(
+        provider.writeFile(uri('/notebooks'), text('x'), { create: true, overwrite: true }),
+        'FileIsADirectory'
+      );
+    });
+
+    it('does not report a failed save as saved', async () => {
+      contents.failWith = new JupyterHubError('other', 'disk full', 500);
+      await expectCode(
+        provider.writeFile(uri('/readme.md'), text('lost?'), { create: true, overwrite: true }),
+        'Unavailable'
+      );
+      contents.failWith = undefined;
+      expect(Buffer.from(await provider.readFile(uri('/readme.md'))).toString()).toBe('# hi');
+      expect(events).toEqual([]);
+    });
+  });
+
+  describe('createDirectory', () => {
+    it('creates a folder', async () => {
+      await provider.createDirectory(uri('/data'));
+      expect(contents.has('/data')).toBe(true);
+      expect(events[0][0]).toEqual({ type: vscode.FileChangeType.Created, uri: uri('/data') });
+    });
+
+    it('refuses an existing path or a missing parent', async () => {
+      await expectCode(provider.createDirectory(uri('/notebooks')), 'FileExists');
+      await expectCode(provider.createDirectory(uri('/a/b')), 'FileNotFound');
+    });
+  });
+
+  it('deletes and reports the change', async () => {
+    await provider.delete(uri('/notebooks'));
+    expect(contents.has('/notebooks')).toBe(false);
+    expect(contents.has('/notebooks/analysis.ipynb')).toBe(false);
+    expect(events[0][0]).toEqual({ type: vscode.FileChangeType.Deleted, uri: uri('/notebooks') });
+    await expectCode(provider.delete(uri('/notebooks')), 'FileNotFound');
+  });
+
+  describe('rename', () => {
+    it('renames a file through the API in one step', async () => {
+      await provider.rename(uri('/readme.md'), uri('/README.md'), { overwrite: false });
+      expect(contents.text('/README.md')).toBe('# hi');
+      expect(contents.has('/readme.md')).toBe(false);
+      expect(contents.calls).toContain('rename /readme.md -> /README.md');
+      expect(events[0]).toEqual([
+        { type: vscode.FileChangeType.Deleted, uri: uri('/readme.md') },
+        { type: vscode.FileChangeType.Created, uri: uri('/README.md') },
+      ]);
+    });
+
+    it('renames folders with their contents', async () => {
+      await provider.rename(uri('/notebooks'), uri('/archive'), { overwrite: false });
+      expect(contents.text('/archive/analysis.ipynb')).toBe('{"cells": []}');
+    });
+
+    it('respects overwrite', async () => {
+      await expectCode(
+        provider.rename(uri('/readme.md'), uri('/locked.txt'), { overwrite: false }),
+        'FileExists'
+      );
+      await provider.rename(uri('/readme.md'), uri('/locked.txt'), { overwrite: true });
+      expect(contents.text('/locked.txt')).toBe('# hi');
+    });
+
+    it('reports a missing source', async () => {
+      await expectCode(
+        provider.rename(uri('/missing'), uri('/x'), { overwrite: false }),
+        'FileNotFound'
+      );
+    });
+  });
+
+  it('keeps # and ? as part of file names', async () => {
+    contents.addFile('/report #1?.txt', 'odd name');
+    const fileUri = uri('/report #1?.txt');
+    expect(fileUri.path).toBe('/report #1?.txt');
+    expect(Buffer.from(await provider.readFile(fileUri)).toString()).toBe('odd name');
+  });
+});
+
+describe('toFileSystemError', () => {
+  const target = jupyterHubUri('/x');
+
+  it.each([
+    ['notFound', 'FileNotFound'],
+    ['badPath', 'FileNotFound'],
+    ['conflict', 'FileExists'],
+    ['notADirectory', 'FileNotADirectory'],
+    ['forbidden', 'NoPermissions'],
+    ['auth', 'NoPermissions'],
+    ['timeout', 'Unavailable'],
+    ['other', 'Unavailable'],
+  ] as const)('maps %s to %s', (kind, code) => {
+    expect(toFileSystemError(new JupyterHubError(kind, 'm'), target).code).toBe(code);
+  });
+
+  it('passes FileSystemErrors through', () => {
+    const original = vscode.FileSystemError.FileExists(target);
+    expect(toFileSystemError(original, target)).toBe(original);
+  });
+});

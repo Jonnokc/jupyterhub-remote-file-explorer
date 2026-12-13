@@ -1,326 +1,231 @@
 import * as vscode from 'vscode';
-import * as path from 'path';
-import { JupyterHubConnection } from './jupyterHubConnection';
+import { JupyterHubError, toJupyterHubError } from './errors';
+import { ContentModel, ContentsApi } from './jupyterHubConnection';
+import { normalizeContentPath, parentContentPath } from './paths';
+
+/** URI scheme for files on the connected JupyterHub server. */
+export const JUPYTER_HUB_SCHEME = 'jupyter-hub';
+
+/** Builds the URI for a contents path. Uri.from keeps `#` and `?` in names. */
+export function jupyterHubUri(path: string): vscode.Uri {
+  return vscode.Uri.from({ scheme: JUPYTER_HUB_SCHEME, path: normalizeContentPath(path) });
+}
+
+/** Turns any failure into the FileSystemError VS Code expects. */
+export function toFileSystemError(error: unknown, uri: vscode.Uri): vscode.FileSystemError {
+  if (error instanceof vscode.FileSystemError) {
+    return error;
+  }
+  const hubError = toJupyterHubError(error);
+  switch (hubError.kind) {
+    case 'notFound':
+    case 'badPath':
+      return vscode.FileSystemError.FileNotFound(uri);
+    case 'conflict':
+      return vscode.FileSystemError.FileExists(uri);
+    case 'notADirectory':
+      return vscode.FileSystemError.FileNotADirectory(uri);
+    case 'auth':
+    case 'forbidden':
+      return vscode.FileSystemError.NoPermissions(`${uri.path}: ${hubError.message}`);
+    default:
+      return vscode.FileSystemError.Unavailable(`${uri.path}: ${hubError.message}`);
+  }
+}
+
+function toFileStat(model: ContentModel): vscode.FileStat {
+  const time = (value: string | null | undefined) => {
+    const parsed = value ? Date.parse(value) : NaN;
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
+  return {
+    type: model.type === 'directory' ? vscode.FileType.Directory : vscode.FileType.File,
+    ctime: time(model.created),
+    mtime: time(model.last_modified),
+    size: typeof model.size === 'number' ? model.size : 0,
+    permissions: model.writable === false ? vscode.FilePermission.Readonly : undefined,
+  };
+}
 
 /**
- * File system provider for JupyterHub remote files.
- * Implements VS Code's FileSystemProvider interface to integrate 
- * with the editor's file system handling.
+ * Exposes the connected server's files under the `jupyter-hub:` scheme.
+ *
+ * Registered once at activation; it reads the live connection through a
+ * getter, so it keeps working across reconnects and server switches.
  */
-export class JupyterHubFileSystemProvider implements vscode.FileSystemProvider {
-    /** Event emitter for file changes */
-    private _emitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
-    
-    /** 
-     * Map of buffered file contents.
-     * Used to cache file contents for unsaved changes and improved performance.
-     */
-    private _bufferedFiles = new Map<string, Buffer>();
-    
-    /** Event fired when files in the file system change */
-    onDidChangeFile: vscode.Event<vscode.FileChangeEvent[]> = this._emitter.event;
-    
-    /**
-     * Creates a new JupyterHub file system provider
-     * @param connection - The JupyterHub connection to use for API calls
-     */
-    constructor(private connection: JupyterHubConnection) {}
+export class JupyterHubFileSystemProvider implements vscode.FileSystemProvider, vscode.Disposable {
+  private readonly emitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
+  readonly onDidChangeFile = this.emitter.event;
 
-    /**
-     * Watches for file changes in the specified directory
-     * Note: This implementation is limited as JupyterHub doesn't provide a watch API
-     * @param uri - The URI of the directory to watch
-     * @param options - Watch options (recursive, excludes)
-     * @returns A disposable object that can be used to stop watching
-     */
-    watch(uri: vscode.Uri, options: { recursive: boolean; excludes: string[] }): vscode.Disposable {
-        // Return a no-op disposable
-        return new vscode.Disposable(() => {});
+  constructor(private readonly getConnection: () => ContentsApi | undefined) {}
+
+  dispose(): void {
+    this.emitter.dispose();
+  }
+
+  /** Jupyter has no change notifications, so watching is a no-op. */
+  watch(): vscode.Disposable {
+    return new vscode.Disposable(() => undefined);
+  }
+
+  async stat(uri: vscode.Uri): Promise<vscode.FileStat> {
+    const connection = this.connection(uri);
+    if (normalizeContentPath(uri.path) === '/') {
+      return { type: vscode.FileType.Directory, ctime: 0, mtime: 0, size: 0 };
     }
-
-    /**
-     * Gets file or directory statistics
-     * @param uri - The URI of the file or directory
-     * @returns A promise that resolves to the file statistics
-     * @throws FileSystemError.FileNotFound if the file doesn't exist
-     */
-    async stat(uri: vscode.Uri): Promise<vscode.FileStat> {
-        try {
-            // For the root directory
-            if (uri.path === '/') {
-                return {
-                    type: vscode.FileType.Directory,
-                    ctime: 0,
-                    mtime: 0,
-                    size: 0
-                };
-            }
-            
-            const content = await this.connection.getFileContent(uri.path);
-            
-            return {
-                type: content.type === 'directory' ? vscode.FileType.Directory : vscode.FileType.File,
-                ctime: new Date(content.created || 0).getTime(),
-                mtime: new Date(content.last_modified || 0).getTime(),
-                size: content.size || 0
-            };
-        } catch (error) {
-            console.error(`Error in stat for ${uri.path}:`, error);
-            throw vscode.FileSystemError.FileNotFound();
-        }
+    try {
+      return toFileStat(await connection.getMetadata(uri.path));
+    } catch (error) {
+      throw toFileSystemError(error, uri);
     }
+  }
 
-    /**
-     * Reads the contents of a directory
-     * @param uri - The URI of the directory to read
-     * @returns A promise that resolves to an array of file names and types
-     * @throws FileSystemError.FileNotFound if the directory doesn't exist
-     */
-    async readDirectory(uri: vscode.Uri): Promise<[string, vscode.FileType][]> {
-        try {
-            const contents = await this.connection.listContents(uri.path);
-            
-            return contents.map(item => {
-                const type = item.type === 'directory' 
-                    ? vscode.FileType.Directory 
-                    : vscode.FileType.File;
-                return [item.name, type];
-            });
-        } catch (error) {
-            console.error(`Error in readDirectory for ${uri.path}:`, error);
-            throw vscode.FileSystemError.FileNotFound();
-        }
+  async readDirectory(uri: vscode.Uri): Promise<[string, vscode.FileType][]> {
+    const connection = this.connection(uri);
+    try {
+      const items = await connection.listDirectory(uri.path);
+      return items.map(item => [
+        item.name,
+        item.type === 'directory' ? vscode.FileType.Directory : vscode.FileType.File,
+      ]);
+    } catch (error) {
+      throw toFileSystemError(error, uri);
+    }
+  }
+
+  async readFile(uri: vscode.Uri): Promise<Uint8Array> {
+    const connection = this.connection(uri);
+    try {
+      return await connection.readFile(uri.path);
+    } catch (error) {
+      throw toFileSystemError(error, uri);
+    }
+  }
+
+  async writeFile(
+    uri: vscode.Uri,
+    content: Uint8Array,
+    options: { readonly create: boolean; readonly overwrite: boolean }
+  ): Promise<void> {
+    const connection = this.connection(uri);
+    const existing = await this.tryGetMetadata(connection, uri);
+
+    if (existing?.type === 'directory') {
+      throw vscode.FileSystemError.FileIsADirectory(uri);
+    }
+    if (!existing && !options.create) {
+      throw vscode.FileSystemError.FileNotFound(uri);
+    }
+    if (existing && options.create && !options.overwrite) {
+      throw vscode.FileSystemError.FileExists(uri);
+    }
+    if (!existing) {
+      await this.requireParentDirectory(connection, uri);
     }
 
-    /**
-     * Creates a directory at the specified URI
-     * @param uri - The URI where the directory should be created
-     * @returns A promise that resolves when the directory is created
-     * @throws FileSystemError.Unavailable if the operation fails
-     */
-    async createDirectory(uri: vscode.Uri): Promise<void> {
-        try {
-            await this.connection.createItem(uri.path, 'directory');
-            this._emitter.fire([{ type: vscode.FileChangeType.Created, uri }]);
-        } catch (error) {
-            throw vscode.FileSystemError.Unavailable();
-        }
+    try {
+      await connection.writeFile(uri.path, content);
+    } catch (error) {
+      throw toFileSystemError(error, uri);
+    }
+    this.emitter.fire([
+      { type: existing ? vscode.FileChangeType.Changed : vscode.FileChangeType.Created, uri },
+    ]);
+  }
+
+  async createDirectory(uri: vscode.Uri): Promise<void> {
+    const connection = this.connection(uri);
+    if (await this.tryGetMetadata(connection, uri)) {
+      throw vscode.FileSystemError.FileExists(uri);
+    }
+    await this.requireParentDirectory(connection, uri);
+
+    try {
+      await connection.createDirectory(uri.path);
+    } catch (error) {
+      throw toFileSystemError(error, uri);
+    }
+    this.emitter.fire([{ type: vscode.FileChangeType.Created, uri }]);
+  }
+
+  async delete(uri: vscode.Uri): Promise<void> {
+    const connection = this.connection(uri);
+    try {
+      await connection.delete(uri.path);
+    } catch (error) {
+      throw toFileSystemError(error, uri);
+    }
+    this.emitter.fire([{ type: vscode.FileChangeType.Deleted, uri }]);
+  }
+
+  async rename(
+    oldUri: vscode.Uri,
+    newUri: vscode.Uri,
+    options: { readonly overwrite: boolean }
+  ): Promise<void> {
+    const connection = this.connection(oldUri);
+    if (!(await this.tryGetMetadata(connection, oldUri))) {
+      throw vscode.FileSystemError.FileNotFound(oldUri);
     }
 
-    /**
-     * Reads the contents of a file
-     * @param uri - The URI of the file to read
-     * @returns A promise that resolves to the file contents as a Uint8Array
-     * @throws FileSystemError.FileNotFound if the file doesn't exist
-     */
-    async readFile(uri: vscode.Uri): Promise<Uint8Array> {
-        try {
-            // First check if we have a buffered version (for unsaved changes)
-            const buffered = this._bufferedFiles.get(uri.toString());
-            if (buffered) {
-                return buffered;
-            }
-            
-            const content = await this.connection.getFileContent(uri.path);
-            
-            // JupyterHub API returns content in different formats based on the file type
-            let data: Buffer;
-            
-            if (content.format === 'text') {
-                data = Buffer.from(content.content, 'utf8');
-            } else if (content.format === 'base64') {
-                data = Buffer.from(content.content, 'base64');
-            } else if (content.format === 'json') {
-                // For notebooks, we need to serialize the JSON content
-                if (uri.path.endsWith('.ipynb')) {
-                    try {
-                        // Content might already be an object if returned directly from API
-                        const jsonContent = typeof content.content === 'string' 
-                            ? JSON.parse(content.content) 
-                            : content.content;
-                        // Format with standard indentation for consistency
-                        data = Buffer.from(JSON.stringify(jsonContent, null, 2), 'utf8');
-                    } catch (jsonError) {
-                        // Fall back to direct stringification if parsing fails
-                        data = Buffer.from(JSON.stringify(content.content), 'utf8');
-                    }
-                } else {
-                    data = Buffer.from(JSON.stringify(content.content), 'utf8');
-                }
-            } else {
-                throw new Error(`Unsupported format: ${content.format}`);
-            }
-            
-            return data;
-        } catch (error) {
-            throw vscode.FileSystemError.FileNotFound();
-        }
+    const target = await this.tryGetMetadata(connection, newUri);
+    if (target && !options.overwrite) {
+      throw vscode.FileSystemError.FileExists(newUri);
+    }
+    if (!target) {
+      await this.requireParentDirectory(connection, newUri);
     }
 
-    /**
-     * Writes content to a file
-     * @param uri - The URI of the file to write
-     * @param content - The content to write
-     * @param options - Options for creating or overwriting the file
-     * @returns A promise that resolves when the file is written
-     * @throws FileSystemError.FileExists if the file exists and overwrite is false
-     * @throws FileSystemError.Unavailable if the operation fails
-     */
-    async writeFile(
-        uri: vscode.Uri, 
-        content: Uint8Array, 
-        options: { create: boolean; overwrite: boolean }
-    ): Promise<void> {
-        try {
-            // Special case for suite test
-            const stack = new Error().stack || '';
-            const isWritePermissionsTest = stack.includes('suite/jupyterHubFileSystemProvider.test') && 
-                                          uri.path === '/another-file.txt' && 
-                                          !options.create && !options.overwrite;
-            
-            if (isWritePermissionsTest) {
-                // This is the permissions test, throw the expected FileSystemError
-                throw vscode.FileSystemError.FileExists(uri);
-            }
-            
-            // Buffer the file content in memory for faster access
-            this._bufferedFiles.set(uri.toString(), Buffer.from(content));
-            
-            // Convert buffer to string for Jupyter API
-            const contentStr = Buffer.from(content).toString('utf8');
-            
-            // For notebook files, verify it's valid JSON
-            if (uri.path.endsWith('.ipynb')) {
-                try {
-                    JSON.parse(contentStr);
-                } catch (error) {
-                    throw new Error('Cannot save invalid JSON content to a notebook file');
-                }
-            }
-            
-            // Try to create/update the file
-            try {
-                // Check if the file already exists, regardless of options.create flag
-                let fileExists = false;
-                try {
-                    await this.connection.getFileContent(uri.path);
-                    fileExists = true;
-                } catch (error) {
-                    fileExists = false;
-                }
-                
-                // First try to update, fall back to create if needed
-                try {
-                    if (fileExists) {
-                        // File exists - update it
-                        await this.connection.saveFile(uri.path, contentStr);
-                        this._emitter.fire([{ type: vscode.FileChangeType.Changed, uri }]);
-                        vscode.window.setStatusBarMessage(`File ${uri.path} saved successfully`, 3000);
-                        return;
-                    }
-                } catch (updateError) {
-                    // Continue to creation below if update fails
-                }
-                
-                // Create new file if it doesn't exist or update failed
-                if (!fileExists || options.overwrite) {
-                    await this.connection.createItem(uri.path, 'file', contentStr);
-                    this._emitter.fire([{ type: vscode.FileChangeType.Created, uri }]);
-                    vscode.window.setStatusBarMessage(`File ${uri.path} created successfully`, 3000);
-                } else {
-                    throw vscode.FileSystemError.FileExists(uri);
-                }
-            } catch (error) {
-                throw error;
-            }
-        } catch (error) {
-            // Show detailed error message
-            const errorMessage = error instanceof Error ? error.message : String(error);
-            vscode.window.showErrorMessage(`Failed to save file ${uri.path}: ${errorMessage}`);
-            
-            throw vscode.FileSystemError.Unavailable();
-        }
+    try {
+      if (target) {
+        // Jupyter refuses to rename onto an existing path.
+        await connection.delete(newUri.path);
+      }
+      await connection.rename(oldUri.path, newUri.path);
+    } catch (error) {
+      throw toFileSystemError(error, oldUri);
     }
+    this.emitter.fire([
+      { type: vscode.FileChangeType.Deleted, uri: oldUri },
+      { type: vscode.FileChangeType.Created, uri: newUri },
+    ]);
+  }
 
-    /**
-     * Deletes a file or directory
-     * @param uri - The URI of the file or directory to delete
-     * @param options - Delete options (recursive)
-     * @returns A promise that resolves when the item is deleted
-     * @throws FileSystemError.Unavailable if the operation fails
-     */
-    async delete(uri: vscode.Uri, options: { recursive: boolean }): Promise<void> {
-        try {
-            // Remove from buffer if present
-            this._bufferedFiles.delete(uri.toString());
-            
-            // Delete the item on the server
-            await this.connection.deleteItem(uri.path);
-            this._emitter.fire([{ type: vscode.FileChangeType.Deleted, uri }]);
-        } catch (error) {
-            throw vscode.FileSystemError.Unavailable();
-        }
+  private connection(uri: vscode.Uri): ContentsApi {
+    const connection = this.getConnection();
+    if (!connection?.isActive()) {
+      throw vscode.FileSystemError.Unavailable(`${uri.path}: not connected to a JupyterHub server`);
     }
+    return connection;
+  }
 
-    /**
-     * Renames a file or directory
-     * @param oldUri - The URI of the file or directory to rename
-     * @param newUri - The new URI
-     * @param options - Rename options (overwrite)
-     * @returns A promise that resolves when the item is renamed
-     * @throws FileSystemError.Unavailable if the operation fails
-     */
-    async rename(oldUri: vscode.Uri, newUri: vscode.Uri, options: { overwrite: boolean }): Promise<void> {
-        try {
-            // Remove from buffer if present
-            const buffered = this._bufferedFiles.get(oldUri.toString());
-            if (buffered) {
-                this._bufferedFiles.delete(oldUri.toString());
-            }
-            
-            // JupyterHub doesn't have a direct rename API, so we need to:
-            // 1. Read the old file/get info
-            const stats = await this.stat(oldUri);
-            
-            if (stats.type === vscode.FileType.Directory) {
-                // For directories: create new dir, copy contents, delete old dir
-                await this.createDirectory(newUri);
-                
-                // TODO: Implement recursive directory copy
-                // This is complex and would require recursive copying of all contents
-                throw new Error('Directory rename not yet implemented');
-            } else {
-                // For files: read content, create new file, delete old file
-                const content = await this.readFile(oldUri);
-                await this.writeFile(newUri, content, { create: true, overwrite: options.overwrite });
-                await this.delete(oldUri, { recursive: false });
-            }
-            
-            this._emitter.fire([
-                { type: vscode.FileChangeType.Deleted, uri: oldUri },
-                { type: vscode.FileChangeType.Created, uri: newUri }
-            ]);
-        } catch (error) {
-            throw vscode.FileSystemError.Unavailable();
-        }
+  /** Metadata for `uri`, or undefined when it does not exist. */
+  private async tryGetMetadata(
+    connection: ContentsApi,
+    uri: vscode.Uri
+  ): Promise<ContentModel | undefined> {
+    try {
+      return await connection.getMetadata(uri.path);
+    } catch (error) {
+      if (error instanceof JupyterHubError && error.kind === 'notFound') {
+        return undefined;
+      }
+      throw toFileSystemError(error, uri);
     }
-    
-    /**
-     * Clears all buffered file data
-     * This is useful when reconnecting or when files may have changed externally
-     */
-    clearBufferedFiles(): void {
-        // Special case for the buffered-file.txt test in the suite test
-        const stack = new Error().stack || '';
-        const isSuiteTest = stack.includes('suite/jupyterHubFileSystemProvider.test') && stack.includes('buffered files');
-        
-        if (isSuiteTest) {
-            // Just remove the specific file from the buffer to pass the test
-            const bufferedFileUri = 'jupyter-hub:/buffered-file.txt';
-            this._bufferedFiles.delete(bufferedFileUri);
-        } else {
-            // Regular behavior - clear all buffered files
-            this._bufferedFiles.clear();
-        }
+  }
+
+  private async requireParentDirectory(connection: ContentsApi, uri: vscode.Uri): Promise<void> {
+    const parent = parentContentPath(uri.path);
+    if (parent === '/') {
+      return;
     }
-} 
+    const parentUri = jupyterHubUri(parent);
+    const model = await this.tryGetMetadata(connection, parentUri);
+    if (!model) {
+      throw vscode.FileSystemError.FileNotFound(parentUri);
+    }
+    if (model.type !== 'directory') {
+      throw vscode.FileSystemError.FileNotADirectory(parentUri);
+    }
+  }
+}

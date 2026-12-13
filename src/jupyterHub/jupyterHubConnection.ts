@@ -1,822 +1,270 @@
+import * as https from 'https';
 import * as vscode from 'vscode';
-import axios from 'axios';
+import axios, { AxiosRequestConfig, Method } from 'axios';
+import { getLog } from '../log';
+import { allowSelfSignedCertificates, connectionTimeout } from '../settings';
+import { JupyterHubError, toJupyterHubError } from './errors';
+import { buildContentsUrl, normalizeContentPath, splitContentPath } from './paths';
+import { HubUserModel, RunningServer, resolveServer } from './servers';
 
-/**
- * Options for establishing a connection to a JupyterHub server
- */
-export interface JupyterHubConnectionOptions {
-  /** URL of the JupyterHub server */
-  serverUrl: string;
-  /** Authentication token for the JupyterHub API */
-  token: string;
-  /** Optional username (will be determined from the API if not provided) */
-  username?: string;
+/** An entry from the Jupyter Contents API. */
+export interface ContentModel {
+  name: string;
+  path: string;
+  type: 'directory' | 'file' | 'notebook';
+  created?: string | null;
+  last_modified?: string | null;
+  size?: number | null;
+  writable?: boolean;
+  format?: 'text' | 'base64' | 'json' | null;
+  content?: unknown;
+  mimetype?: string | null;
 }
 
-/**
- * Interface for JupyterHub connection operations.
- * Used for dependency injection in tests.
- */
-export interface JupyterHubConnectionInterface {
-  /**
-   * Establishes a connection to the JupyterHub server
-   * @returns A promise that resolves to true if connection was successful
-   */
-  connect(): Promise<boolean>;
-
-  /**
-   * Disconnects from the JupyterHub server
-   */
-  disconnect(): void;
-
-  /**
-   * Checks if the connection to the server is active
-   * @returns Whether the connection is active
-   */
+/** The file operations the file system provider and tree view need. */
+export interface ContentsApi {
   isActive(): boolean;
+  /** Metadata only, without the file body */
+  getMetadata(path: string): Promise<ContentModel>;
+  listDirectory(path: string): Promise<ContentModel[]>;
+  readFile(path: string): Promise<Uint8Array>;
+  writeFile(path: string, data: Uint8Array): Promise<ContentModel>;
+  createDirectory(path: string): Promise<ContentModel>;
+  rename(oldPath: string, newPath: string): Promise<ContentModel>;
+  delete(path: string): Promise<void>;
+}
 
-  /**
-   * Retrieves content of a file
-   * @param path Path to the file
-   * @returns Promise resolving to file content
-   */
-  getFileContent(path: string): Promise<any>;
+export interface JupyterHubConnectionOptions {
+  /** Normalised hub base URL, see normalizeHubUrl */
+  hubUrl: string;
+  token: string;
+}
 
-  /**
-   * Saves content to a file
-   * @param path Path to the file
-   * @param content Content to save
-   * @returns Promise resolving when save is complete
-   */
-  saveFile(path: string, content: string): Promise<any>;
+export type ConnectResult =
+  | { status: 'connected'; username: string; server: RunningServer }
+  | { status: 'chooseServer'; username: string; servers: RunningServer[] }
+  | { status: 'serverNotRunning'; username: string; hubHomeUrl: string }
+  | { status: 'unsupported'; username: string; message: string }
+  | { status: 'failed'; error: JupyterHubError };
 
-  /**
-   * Lists contents of a directory
-   * @param path Path to the directory
-   * @returns Promise resolving to array of content items
-   */
-  listContents(path: string): Promise<any[]>;
+let insecureAgent: https.Agent | undefined;
 
-  /**
-   * Gets child items of a directory
-   * @param path Path to the directory
-   * @returns Promise resolving to array of paths
-   */
-  getChildren(path: string): Promise<string[]>;
+/**
+ * Agent for `jupyterhub.allowSelfSignedCertificates`. It skips certificate
+ * validation for this extension's requests only, and changes nothing else
+ * (TLS versions, other extensions, process environment).
+ */
+function selfSignedAgent(): https.Agent {
+  insecureAgent ??= new https.Agent({ rejectUnauthorized: false });
+  return insecureAgent;
+}
 
-  /**
-   * Gets metadata for a file or directory
-   * @param path Path to the item
-   * @returns Promise resolving to metadata object
-   */
-  getMetadata(path: string): Promise<any>;
+function describeUrl(url: string): string {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return '<invalid url>';
+  }
+}
 
-  /**
-   * Creates a new file or directory
-   * @param path Path where to create the item
-   * @param type Type of item to create ('file' or 'directory')
-   * @param content Optional content for files
-   * @returns Promise resolving to created item data
-   */
-  createItem(path: string, type: 'file' | 'directory', content?: string): Promise<any>;
-
-  /**
-   * Deletes a file or directory
-   * @param path Path to the item to delete
-   * @returns Promise resolving when delete is complete
-   */
-  deleteItem(path: string): Promise<void>;
-
-  /**
-   * Gets information about the connected server
-   * @returns Object containing server URL and username
-   */
-  getServerInfo(): { serverUrl: string; username?: string };
-
-  /**
-   * Checks if an error is related to invalid credentials
-   * @param error - The error to check
-   * @returns True if the error is credential-related, false otherwise
-   */
-  isCredentialError(error: any): boolean;
-
-  /**
-   * Checks if an error is related to a connection timeout
-   * @param error - The error to check
-   * @returns True if the error is timeout-related, false otherwise
-   */
-  isTimeoutError(error: any): boolean;
+function decodeContent(model: ContentModel): Uint8Array {
+  if (typeof model.content === 'string' && model.format === 'base64') {
+    return Buffer.from(model.content, 'base64');
+  }
+  if (typeof model.content === 'string' && model.format === 'text') {
+    return Buffer.from(model.content, 'utf8');
+  }
+  if (model.format === 'json') {
+    return Buffer.from(JSON.stringify(model.content, null, 1), 'utf8');
+  }
+  throw new JupyterHubError(
+    'other',
+    `Unexpected content format "${model.format}" for ${model.path}.`
+  );
 }
 
 /**
- * Manages the connection to a JupyterHub server and provides methods to interact with its contents API
+ * One authenticated session with a JupyterHub user server.
+ *
+ * Every request goes through {@link request}, which sends the token only to
+ * the hub's origin, never follows redirects, and turns failures into
+ * {@link JupyterHubError}s.
  */
-export class JupyterHubConnection implements JupyterHubConnectionInterface {
-  private serverUrl: string;
-  private token: string;
+export class JupyterHubConnection implements ContentsApi, vscode.Disposable {
+  private readonly hubUrl: string;
+  private readonly token: string;
   private username?: string;
-  private isConnected: boolean = false;
-  private apiBaseUrl: string = '';
+  private server?: RunningServer;
+  private apiBaseUrl?: string;
+  private connected = false;
 
-  /**
-   * Creates a new JupyterHub connection instance
-   * @param options - Connection configuration options
-   */
+  private readonly authFailedEmitter = new vscode.EventEmitter<void>();
+  /** Fires once when an established session gets a 401, i.e. the token stopped working. */
+  readonly onDidFailAuthentication = this.authFailedEmitter.event;
+
   constructor(options: JupyterHubConnectionOptions) {
-    this.serverUrl = options.serverUrl;
+    this.hubUrl = options.hubUrl.replace(/\/+$/, '');
     this.token = options.token;
-    this.username = options.username;
   }
 
   /**
-   * Creates an HTTPS agent that accepts self-signed certificates when configured to do so
+   * Checks the token against the hub and picks the user's server.
+   * Shows no UI; the caller decides what to tell the user.
    */
-  private getHttpsAgent() {
-    // Create a custom HTTPS agent
-    const https = require('https');
-
-    // Check if we should allow invalid certificates
-    const allowSelfSigned = vscode.workspace
-      .getConfiguration('jupyterhub')
-      .get<boolean>('allowSelfSignedCertificates', true);
-
-    if (allowSelfSigned) {
-      // Use Node's built-in TLS options to bypass certificate validation when allowed
-      return new https.Agent({
-        rejectUnauthorized: false,
-        // Additional options to handle problematic certificate chains
-        checkServerIdentity: () => undefined, // Skip hostname checks
-        secureOptions: require('constants').SSL_OP_NO_TLSv1_2, // Try forcing TLS 1.3 or 1.1
-        maxVersion: 'TLSv1.3',
-        minVersion: 'TLSv1',
-      });
-    } else {
-      // Use default certificate validation behavior
-      return new https.Agent({
-        rejectUnauthorized: true,
-      });
-    }
-  }
-
-  /**
-   * Safely stringifies an object, handling circular references
-   */
-  private safeStringify(obj: any): string {
+  async connect(preferredServerName?: string): Promise<ConnectResult> {
+    let user: HubUserModel;
     try {
-      return JSON.stringify(obj);
+      user = await this.request<HubUserModel>('GET', `${this.hubUrl}/hub/api/user`);
     } catch (error) {
-      return '[Cannot stringify - circular reference]';
-    }
-  }
-
-  /**
-   * Establishes a connection to the JupyterHub server
-   * @returns A promise that resolves to true if connection was successful, false otherwise
-   * @throws Error if the connection fails
-   */
-  public async connect(): Promise<boolean> {
-    try {
-      // Normalize URL
-      if (!this.serverUrl.startsWith('http')) {
-        this.serverUrl = `https://${this.serverUrl}`;
-      }
-
-      if (this.serverUrl.endsWith('/')) {
-        this.serverUrl = this.serverUrl.slice(0, -1);
-      }
-
-      // Get timeout from configuration
-      const timeout = vscode.workspace
-        .getConfiguration('jupyterhub')
-        .get<number>('connectionTimeout', 10000);
-
-      // Check if we should allow invalid certificates
-      const allowSelfSigned = vscode.workspace
-        .getConfiguration('jupyterhub')
-        .get<boolean>('allowSelfSignedCertificates', true);
-
-      // Disable Node.js certificate validation globally for this request if allowed
-      let originalTlsSetting;
-      if (allowSelfSigned) {
-        originalTlsSetting = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-        process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-      }
-
-      // Validate connection by getting user info
-      const response = await axios.get(`${this.serverUrl}/hub/api/user`, {
-        headers: {
-          Authorization: `token ${this.token}`,
-        },
-        timeout: timeout,
-        // Configure HTTPS agent based on settings
-        httpsAgent: this.getHttpsAgent(),
-      });
-
-      if (response.status === 200 && response.data) {
-        this.username = response.data.name;
-        this.apiBaseUrl = `${this.serverUrl}/user/${this.username}/api`;
-        this.isConnected = true;
-
-        // Reset NODE_TLS_REJECT_UNAUTHORIZED to its original value if changed
-        if (allowSelfSigned && originalTlsSetting !== undefined) {
-          process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalTlsSetting;
-        }
-
-        return true;
-      }
-
-      // Reset NODE_TLS_REJECT_UNAUTHORIZED to its original value if changed
-      if (allowSelfSigned && originalTlsSetting !== undefined) {
-        process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalTlsSetting;
-      }
-
-      return false;
-    } catch (error) {
-      // Reset NODE_TLS_REJECT_UNAUTHORIZED to its original value if it was changed
-      const allowSelfSigned = vscode.workspace
-        .getConfiguration('jupyterhub')
-        .get<boolean>('allowSelfSignedCertificates', true);
-
-      if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' && allowSelfSigned) {
-        process.env.NODE_TLS_REJECT_UNAUTHORIZED = '1';
-      }
-
-      console.error('Failed to connect to JupyterHub server:', error);
-
-      // Continue with existing error handling code
-      if (axios.isAxiosError(error) && error.message.includes('certificate')) {
-        if (allowSelfSigned) {
-          vscode.window.showErrorMessage(
-            'SSL certificate error when connecting to JupyterHub server, even though certificate validation is disabled. There may be a network issue or proxy intercepting the connection.'
-          );
-        } else {
-          const action = await vscode.window.showErrorMessage(
-            'SSL certificate validation error. This server may use a self-signed certificate.',
-            'Disable Certificate Validation',
-            'Open Settings',
-            'Cancel'
-          );
-
-          if (action === 'Disable Certificate Validation') {
-            // Update the setting
-            await vscode.workspace
-              .getConfiguration('jupyterhub')
-              .update('allowSelfSignedCertificates', true, vscode.ConfigurationTarget.Global);
-            vscode.window.showInformationMessage(
-              'Certificate validation disabled. Please try connecting again.'
-            );
-          } else if (action === 'Open Settings') {
-            await vscode.commands.executeCommand(
-              'workbench.action.openSettings',
-              'jupyterhub.allowSelfSignedCertificates'
-            );
-          }
-        }
-        return false;
-      }
-
-      // Check for unauthorized error - likely invalid or expired token
-      if (this.isCredentialError(error)) {
-        vscode.window.showErrorMessage(
-          'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-        );
-        // Dispatch a custom event for credential invalidation
-        const invalidCredentialsEvent = new vscode.EventEmitter<void>();
-        vscode.commands.executeCommand('jupyterhub-remote-file-explorer.updateCredentials');
-      } else if (this.isTimeoutError(error)) {
-        vscode.window.showErrorMessage(
-          `Connection to JupyterHub server timed out. Please check your network connection and server status.`
-        );
-      } else {
-        vscode.window.showErrorMessage(
-          `Failed to connect to JupyterHub server: ${error instanceof Error ? error.message : String(error)}`
-        );
-      }
-      return false;
-    }
-  }
-
-  /**
-   * Disconnects from the JupyterHub server
-   */
-  public disconnect(): void {
-    this.isConnected = false;
-  }
-
-  /**
-   * Lists the contents at the specified path on the JupyterHub server
-   * @param path - The directory path to list
-   * @returns A promise that resolves to an array of content items
-   * @throws Error if not connected or if the operation fails
-   */
-  public async listContents(path: string): Promise<any[]> {
-    if (!this.isConnected) {
-      throw new Error('Not connected to JupyterHub server');
+      return { status: 'failed', error: toJupyterHubError(error) };
     }
 
-    try {
-      // Normalize path
-      if (!path.startsWith('/')) {
-        path = `/${path}`;
-      }
-
-      const response = await axios.get(`${this.apiBaseUrl}/contents${path}`, {
-        headers: {
-          Authorization: `token ${this.token}`,
-        },
-        timeout: vscode.workspace
-          .getConfiguration('jupyterhub')
-          .get<number>('connectionTimeout', 10000),
-        httpsAgent: this.getHttpsAgent(),
-      });
-
-      if (response.status === 200 && response.data) {
-        return response.data.content || [];
-      }
-
-      return [];
-    } catch (error) {
-      console.error(`Failed to list contents at path ${path}:`, error);
-
-      // Check for unauthorized error - likely invalid or expired token
-      if (this.isCredentialError(error)) {
-        vscode.window.showErrorMessage(
-          'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-        );
-        this.isConnected = false;
-        vscode.commands.executeCommand('jupyterhub-remote-file-explorer.updateCredentials');
-        throw new Error('Invalid credentials');
-      } else if (this.isTimeoutError(error)) {
-        vscode.window.showErrorMessage(
-          `Operation timed out. Please check your network connection and server status.`
-        );
-        throw new Error('Connection timeout');
-      }
-
-      throw new Error(
-        `Failed to list contents: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-  }
-
-  /**
-   * Retrieves the content of a file from the JupyterHub server
-   * @param path - The path of the file to retrieve
-   * @returns A promise that resolves to the file content object
-   * @throws Error if not connected, if the file is not found, or if the operation fails
-   */
-  public async getFileContent(path: string): Promise<any> {
-    if (!this.isConnected) {
-      throw new Error('Not connected to JupyterHub server');
-    }
-
-    try {
-      // Normalize path - ensure it starts with a slash and remove any double slashes
-      if (!path.startsWith('/')) {
-        path = `/${path}`;
-      }
-      path = path.replace(/\/+/g, '/');
-
-      // For JupyterHub API, we might need to remove leading slash in some cases
-      // but we'll first try with the slash as is
-      const apiPath = path;
-
-      try {
-        const response = await axios.get(`${this.apiBaseUrl}/contents${apiPath}`, {
-          headers: {
-            Authorization: `token ${this.token}`,
-            'Content-Type': 'application/json',
-          },
-          params: {
-            content: 1,
-          },
-          timeout: vscode.workspace
-            .getConfiguration('jupyterhub')
-            .get<number>('connectionTimeout', 10000),
-          httpsAgent: this.getHttpsAgent(),
-        });
-
-        if (response.status === 200 && response.data) {
-          return response.data;
-        }
-      } catch (error) {
-        // If path with leading slash fails, try without the leading slash
-        if (path.startsWith('/')) {
-          const altPath = path.substring(1);
-
-          const altResponse = await axios.get(`${this.apiBaseUrl}/contents/${altPath}`, {
-            headers: {
-              Authorization: `token ${this.token}`,
-              'Content-Type': 'application/json',
-            },
-            params: {
-              content: 1,
-            },
-            timeout: vscode.workspace
-              .getConfiguration('jupyterhub')
-              .get<number>('connectionTimeout', 10000),
-            httpsAgent: this.getHttpsAgent(),
-          });
-
-          if (altResponse.status === 200 && altResponse.data) {
-            return altResponse.data;
-          }
-        } else {
-          // If we're here, the initial request failed and we've already tried the alternative
-          throw error;
-        }
-      }
-
-      throw new Error('Failed to get file content');
-    } catch (error) {
-      // For 404 when explicitly checking file existence, we want a cleaner log
-      const is404 = axios.isAxiosError(error) && error.response?.status === 404;
-
-      // Check for unauthorized error - likely invalid or expired token
-      if (this.isCredentialError(error)) {
-        vscode.window.showErrorMessage(
-          'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-        );
-        this.isConnected = false;
-        vscode.commands.executeCommand('jupyterhub-remote-file-explorer.updateCredentials');
-        throw new Error('Invalid credentials');
-      } else if (this.isTimeoutError(error)) {
-        vscode.window.showErrorMessage(
-          `Operation timed out. Please check your network connection and server status.`
-        );
-        throw new Error('Connection timeout');
-      }
-
-      throw new Error(
-        `Failed to get file content: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-  }
-
-  /**
-   * Creates a file or directory on the JupyterHub server
-   * @param path - The path of the item to create
-   * @param type - The type of item ('file' or 'directory')
-   * @param content - The content for files (ignored for directories)
-   * @returns A promise that resolves to the created item data
-   * @throws Error if not connected or if the operation fails
-   */
-  public async createItem(
-    path: string,
-    type: 'file' | 'directory',
-    content?: string
-  ): Promise<any> {
-    if (!this.isConnected) {
-      throw new Error('Not connected to JupyterHub server');
-    }
-
-    try {
-      // Check for unsupported item types
-      if (type !== 'file' && type !== 'directory') {
-        throw new Error(`Unsupported item type: ${type}`);
-      }
-
-      // Normalize path
-      if (!path.startsWith('/')) {
-        path = `/${path}`;
-      }
-
-      // Log creation attempt
-      console.log(`Creating ${type} at path: ${path}`);
-
-      // Create the item using PUT request - this works for both files and directories
-      // and ensures direct creation with the correct name
-      let requestData: any = {};
-
-      if (type === 'directory') {
-        // Directory creation
-        requestData = {
-          type: 'directory',
-        };
-      } else {
-        // type === 'file'
-        // File creation
-        const isNotebook = path.endsWith('.ipynb');
-
-        if (isNotebook) {
-          // For notebook files, we need proper JSON structure
-          // If content is provided, parse it, otherwise create empty notebook
-          const notebookContent = content
-            ? JSON.parse(content)
-            : {
-                cells: [],
-                metadata: {
-                  kernelspec: {
-                    display_name: 'Python 3',
-                    language: 'python',
-                    name: 'python3',
-                  },
-                },
-                nbformat: 4,
-                nbformat_minor: 4,
-              };
-
-          requestData = {
-            type: 'notebook',
-            content: notebookContent,
-            format: 'json',
-          };
-        } else {
-          // Regular text file
-          requestData = {
-            type: 'file',
-            content: content || '',
-            format: 'text',
-          };
-        }
-      }
-
-      // Make the PUT request
-      const response = await axios.put(`${this.apiBaseUrl}/contents${path}`, requestData, {
-        headers: {
-          Authorization: `token ${this.token}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: vscode.workspace
-          .getConfiguration('jupyterhub')
-          .get<number>('connectionTimeout', 10000),
-        httpsAgent: this.getHttpsAgent(),
-      });
-
-      if (response.status === 201 || response.status === 200) {
-        console.log(`Successfully created ${type} at path: ${path}`);
-        return response.data;
-      }
-
-      throw new Error(`Failed to create ${type}`);
-    } catch (error) {
-      console.error(`Failed to create ${type} at path ${path}:`, error);
-
-      // Check for unauthorized error - likely invalid or expired token
-      if (this.isCredentialError(error)) {
-        vscode.window.showErrorMessage(
-          'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-        );
-        this.isConnected = false;
-        vscode.commands.executeCommand('jupyterhub-remote-file-explorer.updateCredentials');
-        throw new Error('Invalid credentials');
-      } else if (this.isTimeoutError(error)) {
-        vscode.window.showErrorMessage(
-          `Operation timed out. Please check your network connection and server status.`
-        );
-        throw new Error('Connection timeout');
-      }
-
-      throw new Error(
-        `Failed to create ${type}: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-  }
-
-  /**
-   * Saves content to an existing file on the JupyterHub server
-   * @param path - The path of the file to save
-   * @param content - The content to save
-   * @returns A promise that resolves to the saved file data
-   * @throws Error if not connected or if the operation fails
-   */
-  public async saveFile(path: string, content: string): Promise<any> {
-    if (!this.isConnected) {
-      throw new Error('Not connected to JupyterHub server');
-    }
-
-    try {
-      // Normalize path
-      if (!path.startsWith('/')) {
-        path = `/${path}`;
-      }
-
-      // For all files, we must use 'text' format for PUT requests
-      const data: any = {
-        type: 'file',
-        content: content,
-        format: 'text',
+    if (!user || typeof user.name !== 'string' || user.name === '') {
+      return {
+        status: 'failed',
+        error: new JupyterHubError(
+          'other',
+          'The address answered, but not like a JupyterHub. Check the hub URL.'
+        ),
       };
+    }
+    this.username = user.name;
 
-      const response = await axios.put(`${this.apiBaseUrl}/contents${path}`, data, {
-        headers: {
-          Authorization: `token ${this.token}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: vscode.workspace
-          .getConfiguration('jupyterhub')
-          .get<number>('connectionTimeout', 10000),
-        httpsAgent: this.getHttpsAgent(),
-      });
-
-      if (response.status === 200 && response.data) {
-        return response.data;
-      }
-
-      throw new Error('Failed to save file');
-    } catch (error) {
-      // Check for unauthorized error - likely invalid or expired token
-      if (this.isCredentialError(error)) {
-        vscode.window.showErrorMessage(
-          'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-        );
-        this.isConnected = false;
-        vscode.commands.executeCommand('jupyterhub-remote-file-explorer.updateCredentials');
-        throw new Error('Invalid credentials');
-      } else if (this.isTimeoutError(error)) {
-        vscode.window.showErrorMessage(
-          `Operation timed out. Please check your network connection and server status.`
-        );
-        throw new Error('Connection timeout');
-      } else {
-        // Show detailed error message to help debug
-        const errorMessage =
-          axios.isAxiosError(error) && error.response
-            ? `${error.message} (${error.response.status}: ${JSON.stringify(error.response.data)})`
-            : `${error instanceof Error ? error.message : String(error)}`;
-        vscode.window.showErrorMessage(`Failed to save file: ${errorMessage}`);
-      }
-
-      throw new Error(
-        `Failed to save file: ${error instanceof Error ? error.message : String(error)}`
-      );
+    const resolution = resolveServer(this.hubUrl, user, preferredServerName);
+    switch (resolution.kind) {
+      case 'resolved':
+        this.useServer(resolution.server);
+        return { status: 'connected', username: user.name, server: resolution.server };
+      case 'choose':
+        return { status: 'chooseServer', username: user.name, servers: resolution.servers };
+      case 'notRunning':
+        return {
+          status: 'serverNotRunning',
+          username: user.name,
+          hubHomeUrl: resolution.hubHomeUrl,
+        };
+      case 'crossOrigin':
+        return {
+          status: 'unsupported',
+          username: user.name,
+          message: `This hub serves your Jupyter server from another host (${resolution.origins.join(', ')}). Hubs that use subdomains are not supported yet, so the token was not sent there.`,
+        };
     }
   }
 
-  /**
-   * Get children paths from a directory
-   * @param path - The path of the directory
-   * @returns A promise that resolves to an array of child paths
-   * @throws Error if not connected or if the operation fails
-   */
-  public async getChildren(path: string): Promise<string[]> {
-    if (!this.isConnected) {
-      throw new Error('Not connected to JupyterHub server');
+  /** Uses a server from a {@link ConnectResult} of status 'chooseServer'. */
+  useServer(server: RunningServer): void {
+    if (new URL(server.baseUrl).origin !== new URL(`${this.hubUrl}/`).origin) {
+      throw new JupyterHubError('other', "The server is not on the hub's host.");
     }
-
-    try {
-      const contents = await this.listContents(path);
-      return contents.map(item => {
-        const itemPath = path === '/' ? `/${item.name}` : `${path}/${item.name}`;
-        return itemPath;
-      });
-    } catch (error) {
-      console.error(`Failed to get children for path ${path}:`, error);
-      throw new Error(
-        `Failed to get children: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
+    this.server = server;
+    this.apiBaseUrl = `${server.baseUrl}api`;
+    this.connected = true;
+    getLog().info(`Connected to ${describeUrl(server.baseUrl)} on ${new URL(this.hubUrl).host}`);
   }
 
-  /**
-   * Get metadata for an item
-   * @param path - The path of the item
-   * @returns A promise that resolves to the item metadata
-   * @throws Error if not connected or if the operation fails
-   */
-  public async getMetadata(path: string): Promise<any> {
-    if (!this.isConnected) {
-      throw new Error('Not connected to JupyterHub server');
-    }
-
-    try {
-      // Normalize path
-      if (!path.startsWith('/')) {
-        path = `/${path}`;
-      }
-
-      const response = await axios.get(`${this.apiBaseUrl}/contents${path}`, {
-        headers: {
-          Authorization: `token ${this.token}`,
-        },
-        timeout: vscode.workspace
-          .getConfiguration('jupyterhub')
-          .get<number>('connectionTimeout', 10000),
-        httpsAgent: this.getHttpsAgent(),
-      });
-
-      if (response.status === 200 && response.data) {
-        return response.data;
-      }
-
-      throw new Error('Failed to get metadata');
-    } catch (error) {
-      console.error(`Failed to get metadata for path ${path}:`, error);
-
-      if (this.isCredentialError(error)) {
-        vscode.window.showErrorMessage(
-          'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-        );
-        this.isConnected = false;
-        vscode.commands.executeCommand('jupyterhub-remote-file-explorer.updateCredentials');
-        throw new Error('Invalid credentials');
-      } else if (this.isTimeoutError(error)) {
-        vscode.window.showErrorMessage(
-          `Operation timed out. Please check your network connection and server status.`
-        );
-        throw new Error('Connection timeout');
-      }
-
-      throw new Error(
-        `Failed to get metadata: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
+  disconnect(): void {
+    this.connected = false;
   }
 
-  /**
-   * Deletes a file or directory on the JupyterHub server
-   * @param path - The path of the item to delete
-   * @returns A promise that resolves when deletion is complete
-   * @throws Error if not connected or if the operation fails
-   */
-  public async deleteItem(path: string): Promise<void> {
-    if (!this.isConnected) {
-      throw new Error('Not connected to JupyterHub server');
-    }
-
-    try {
-      // Normalize path
-      if (!path.startsWith('/')) {
-        path = `/${path}`;
-      }
-
-      const response = await axios.delete(`${this.apiBaseUrl}/contents${path}`, {
-        headers: {
-          Authorization: `token ${this.token}`,
-        },
-        timeout: vscode.workspace
-          .getConfiguration('jupyterhub')
-          .get<number>('connectionTimeout', 10000),
-        httpsAgent: this.getHttpsAgent(),
-      });
-
-      if (response.status !== 204) {
-        throw new Error('Failed to delete item');
-      }
-    } catch (error) {
-      console.error(`Failed to delete item at path ${path}:`, error);
-
-      // Check for unauthorized error - likely invalid or expired token
-      if (this.isCredentialError(error)) {
-        vscode.window.showErrorMessage(
-          'JupyterHub credentials are invalid or expired. Please reconnect with new credentials.'
-        );
-        this.isConnected = false;
-        vscode.commands.executeCommand('jupyterhub-remote-file-explorer.updateCredentials');
-        throw new Error('Invalid credentials');
-      } else if (this.isTimeoutError(error)) {
-        vscode.window.showErrorMessage(
-          `Operation timed out. Please check your network connection and server status.`
-        );
-        throw new Error('Connection timeout');
-      }
-
-      throw new Error(
-        `Failed to delete item: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
+  dispose(): void {
+    this.disconnect();
+    this.authFailedEmitter.dispose();
   }
 
-  /**
-   * Checks if the connection to the JupyterHub server is active
-   * @returns True if connected, false otherwise
-   */
-  public isActive(): boolean {
-    return this.isConnected;
+  isActive(): boolean {
+    return this.connected;
   }
 
-  /**
-   * Gets information about the connected server
-   * @returns Object containing server URL and username
-   */
-  public getServerInfo(): { serverUrl: string; username?: string } {
-    return {
-      serverUrl: this.serverUrl,
-      username: this.username,
+  getServerInfo(): { hubUrl: string; username?: string; serverName?: string } {
+    return { hubUrl: this.hubUrl, username: this.username, serverName: this.server?.name };
+  }
+
+  async getMetadata(path: string): Promise<ContentModel> {
+    return this.request<ContentModel>('GET', this.contentsUrl(path), { params: { content: 0 } });
+  }
+
+  async listDirectory(path: string): Promise<ContentModel[]> {
+    const model = await this.request<ContentModel>('GET', this.contentsUrl(path), {
+      params: { content: 1 },
+    });
+    if (model.type !== 'directory' || !Array.isArray(model.content)) {
+      throw new JupyterHubError('notADirectory', `${normalizeContentPath(path)} is not a folder.`);
+    }
+    return model.content as ContentModel[];
+  }
+
+  /** Reads the raw bytes of any file, notebooks included. */
+  async readFile(path: string): Promise<Uint8Array> {
+    const model = await this.request<ContentModel>('GET', this.contentsUrl(path), {
+      params: { type: 'file', format: 'base64', content: 1 },
+    });
+    return decodeContent(model);
+  }
+
+  /** Creates or replaces a file with the given bytes. */
+  async writeFile(path: string, data: Uint8Array): Promise<ContentModel> {
+    return this.request<ContentModel>('PUT', this.contentsUrl(path), {
+      data: { type: 'file', format: 'base64', content: Buffer.from(data).toString('base64') },
+    });
+  }
+
+  async createDirectory(path: string): Promise<ContentModel> {
+    return this.request<ContentModel>('PUT', this.contentsUrl(path), {
+      data: { type: 'directory' },
+    });
+  }
+
+  /** Renames or moves a file or folder. */
+  async rename(oldPath: string, newPath: string): Promise<ContentModel> {
+    return this.request<ContentModel>('PATCH', this.contentsUrl(oldPath), {
+      data: { path: splitContentPath(newPath).join('/') },
+    });
+  }
+
+  async delete(path: string): Promise<void> {
+    await this.request<void>('DELETE', this.contentsUrl(path));
+  }
+
+  private contentsUrl(path: string): string {
+    if (!this.connected || !this.apiBaseUrl) {
+      throw new JupyterHubError('notConnected', 'Not connected to a JupyterHub server.');
+    }
+    return buildContentsUrl(this.apiBaseUrl, path);
+  }
+
+  private async request<T>(
+    method: Method,
+    url: string,
+    options: { params?: Record<string, string | number>; data?: unknown } = {}
+  ): Promise<T> {
+    const config: AxiosRequestConfig = {
+      method,
+      url,
+      params: options.params,
+      data: options.data,
+      headers: { Authorization: `token ${this.token}`, Accept: 'application/json' },
+      timeout: connectionTimeout(),
+      // Never follow redirects: the token must not travel to another host.
+      maxRedirects: 0,
+      responseType: 'json',
+      // No agent by default, so VS Code's proxy and system certificate support applies.
+      httpsAgent: allowSelfSignedCertificates() ? selfSignedAgent() : undefined,
     };
-  }
 
-  /**
-   * Checks if an error is related to invalid credentials
-   * @param error - The error to check
-   * @returns True if the error is credential-related, false otherwise
-   */
-  public isCredentialError(error: any): boolean {
-    return (
-      axios.isAxiosError(error) &&
-      (error.response?.status === 401 || error.response?.status === 403)
-    );
-  }
-
-  /**
-   * Checks if an error is related to a connection timeout
-   * @param error - The error to check
-   * @returns True if the error is timeout-related, false otherwise
-   */
-  public isTimeoutError(error: any): boolean {
-    return (
-      axios.isAxiosError(error) &&
-      (error.code === 'ECONNABORTED' || error.message.includes('timeout'))
-    );
+    try {
+      const response = await axios.request<T>(config);
+      return response.data;
+    } catch (raw) {
+      const error = toJupyterHubError(raw);
+      getLog().warn(
+        `${method} ${describeUrl(url)} failed (${error.kind}${error.status ? `, HTTP ${error.status}` : ''}): ${error.message}`
+      );
+      if (error.kind === 'auth' && this.connected) {
+        this.connected = false;
+        this.authFailedEmitter.fire();
+      }
+      throw error;
+    }
   }
 }
