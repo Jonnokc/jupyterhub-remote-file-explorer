@@ -10,6 +10,7 @@ All notable changes to the "jupyterhub-remote-file-explorer" extension will be d
 - Allowing self-signed certificates no longer turns off certificate checks for every extension in VS Code. It now applies to this extension's requests only and changes nothing else about TLS. The setting is off by default and can't be set by a workspace.
 - The token is never sent to another host. Redirects are not followed, and server addresses must be on the hub's host.
 - File paths are encoded in request URLs, and `.` and `..` path segments are refused.
+- A file left open after switching to another hub or server can't be saved to the new one.
 - Logs no longer include request headers, so the token can't end up in them.
 - You are warned before a token is sent over plain HTTP to another machine.
 - Updated axios to 1.22.0 and refreshed the development dependencies.

@@ -1,14 +1,24 @@
+import { randomUUID } from 'crypto';
 import * as vscode from 'vscode';
+import { getLog } from '../log';
 import { JupyterHubError, toJupyterHubError } from './errors';
 import { ContentModel, ContentsApi } from './jupyterHubConnection';
-import { normalizeContentPath, parentContentPath } from './paths';
+import { baseName, joinContentPath, normalizeContentPath, parentContentPath } from './paths';
 
 /** URI scheme for files on the connected JupyterHub server. */
 export const JUPYTER_HUB_SCHEME = 'jupyter-hub';
 
-/** Builds the URI for a contents path. Uri.from keeps `#` and `?` in names. */
-export function jupyterHubUri(path: string): vscode.Uri {
-  return vscode.Uri.from({ scheme: JUPYTER_HUB_SCHEME, path: normalizeContentPath(path) });
+/**
+ * Builds the URI for a contents path on one connection. The authority is the
+ * connection's id, so the URI only ever reaches the server it came from.
+ * Uri.from keeps `#` and `?` in names.
+ */
+export function jupyterHubUri(connectionId: string, path: string): vscode.Uri {
+  return vscode.Uri.from({
+    scheme: JUPYTER_HUB_SCHEME,
+    authority: connectionId,
+    path: normalizeContentPath(path),
+  });
 }
 
 /** Turns any failure into the FileSystemError VS Code expects. */
@@ -51,7 +61,9 @@ function toFileStat(model: ContentModel): vscode.FileStat {
  * Exposes the connected server's files under the `jupyter-hub:` scheme.
  *
  * Registered once at activation; it reads the live connection through a
- * getter, so it keeps working across reconnects and server switches.
+ * getter, so it keeps working across reconnects. A URI from another hub or
+ * server is refused, so a file left open after switching can't be saved to
+ * the wrong place.
  */
 export class JupyterHubFileSystemProvider implements vscode.FileSystemProvider, vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
@@ -164,6 +176,10 @@ export class JupyterHubFileSystemProvider implements vscode.FileSystemProvider, 
     options: { readonly overwrite: boolean }
   ): Promise<void> {
     const connection = this.connection(oldUri);
+    this.connection(newUri);
+    if (normalizeContentPath(oldUri.path) === normalizeContentPath(newUri.path)) {
+      return;
+    }
     if (!(await this.tryGetMetadata(connection, oldUri))) {
       throw vscode.FileSystemError.FileNotFound(oldUri);
     }
@@ -178,10 +194,10 @@ export class JupyterHubFileSystemProvider implements vscode.FileSystemProvider, 
 
     try {
       if (target) {
-        // Jupyter refuses to rename onto an existing path.
-        await connection.delete(newUri.path);
+        await this.renameOver(connection, oldUri.path, newUri.path);
+      } else {
+        await connection.rename(oldUri.path, newUri.path);
       }
-      await connection.rename(oldUri.path, newUri.path);
     } catch (error) {
       throw toFileSystemError(error, oldUri);
     }
@@ -191,10 +207,48 @@ export class JupyterHubFileSystemProvider implements vscode.FileSystemProvider, 
     ]);
   }
 
+  /**
+   * Jupyter refuses to rename onto an existing path. The target is moved
+   * aside first and only removed once the rename has worked; if the rename
+   * fails, the target is put back.
+   */
+  private async renameOver(connection: ContentsApi, from: string, to: string): Promise<void> {
+    const backup = joinContentPath(
+      parentContentPath(to),
+      `.${baseName(to)}.${randomUUID().slice(0, 8)}.replaced`
+    );
+    await connection.rename(to, backup);
+
+    try {
+      await connection.rename(from, to);
+    } catch (error) {
+      try {
+        await connection.rename(backup, to);
+      } catch (restoreError) {
+        getLog().error(`Could not move ${backup} back to ${to}: ${describe(restoreError)}`);
+        throw vscode.FileSystemError.Unavailable(
+          `Renaming ${from} failed (${describe(error)}). The file it was replacing is at ${backup}.`
+        );
+      }
+      throw error;
+    }
+
+    try {
+      await connection.delete(backup);
+    } catch (error) {
+      getLog().warn(`Renamed ${from} to ${to}, but could not remove ${backup}: ${describe(error)}`);
+    }
+  }
+
   private connection(uri: vscode.Uri): ContentsApi {
     const connection = this.getConnection();
     if (!connection?.isActive()) {
       throw vscode.FileSystemError.Unavailable(`${uri.path}: not connected to a JupyterHub server`);
+    }
+    if (uri.authority !== connection.connectionId()) {
+      throw vscode.FileSystemError.Unavailable(
+        `${uri.path} was opened from a different JupyterHub server or connection. Open it again from the JupyterHub Explorer.`
+      );
     }
     return connection;
   }
@@ -219,7 +273,7 @@ export class JupyterHubFileSystemProvider implements vscode.FileSystemProvider, 
     if (parent === '/') {
       return;
     }
-    const parentUri = jupyterHubUri(parent);
+    const parentUri = uri.with({ path: parent });
     const model = await this.tryGetMetadata(connection, parentUri);
     if (!model) {
       throw vscode.FileSystemError.FileNotFound(parentUri);
@@ -228,4 +282,8 @@ export class JupyterHubFileSystemProvider implements vscode.FileSystemProvider, 
       throw vscode.FileSystemError.FileNotADirectory(parentUri);
     }
   }
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

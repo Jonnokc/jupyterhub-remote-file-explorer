@@ -14,6 +14,10 @@ interface Entry {
  */
 export class FakeContents implements ContentsApi {
   active = true;
+  /** Returned by connectionId(); file URIs must carry it as their authority. */
+  id = 'fake-connection';
+  /** When it returns an error for a call such as `rename /a -> /b`, that call fails. */
+  failOn: ((call: string) => JupyterHubError | undefined) | undefined;
   private readonly entries = new Map<string, Entry>([['/', { type: 'directory', writable: true }]]);
   /** When set, every call fails with this error. */
   failWith: JupyterHubError | undefined;
@@ -47,6 +51,14 @@ export class FakeContents implements ContentsApi {
 
   isActive(): boolean {
     return this.active;
+  }
+
+  connectionId(): string {
+    return this.id;
+  }
+
+  paths(): string[] {
+    return [...this.entries.keys()].sort();
   }
 
   async getMetadata(path: string): Promise<ContentModel> {
@@ -117,9 +129,14 @@ export class FakeContents implements ContentsApi {
   }
 
   private record(method: string, path: string): void {
-    this.calls.push(`${method} ${path}`);
+    const call = `${method} ${path}`;
+    this.calls.push(call);
     if (this.failWith) {
       throw this.failWith;
+    }
+    const failure = this.failOn?.(call);
+    if (failure) {
+      throw failure;
     }
   }
 

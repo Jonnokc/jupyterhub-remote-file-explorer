@@ -7,7 +7,7 @@ import {
 } from '../jupyterHub/jupyterHubFileSystemProvider';
 import { FakeContents } from './fakes/fakeContents';
 
-const uri = (path: string) => jupyterHubUri(path);
+const uri = (path: string) => jupyterHubUri('fake-connection', path);
 const text = (value: string) => Buffer.from(value, 'utf8');
 
 async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
@@ -218,6 +218,58 @@ describe('JupyterHubFileSystemProvider', () => {
       );
       await provider.rename(uri('/readme.md'), uri('/locked.txt'), { overwrite: true });
       expect(contents.text('/locked.txt')).toBe('# hi');
+      expect(contents.paths()).toEqual([
+        '/',
+        '/locked.txt',
+        '/notebooks',
+        '/notebooks/analysis.ipynb',
+      ]);
+    });
+
+    it('puts the replaced file back when the rename fails', async () => {
+      contents.failOn = call =>
+        call === 'rename /readme.md -> /locked.txt'
+          ? new JupyterHubError('forbidden', 'Permission denied (HTTP 403)', 403)
+          : undefined;
+
+      await expectCode(
+        provider.rename(uri('/readme.md'), uri('/locked.txt'), { overwrite: true }),
+        'NoPermissions'
+      );
+
+      expect(contents.text('/locked.txt')).toBe('read only');
+      expect(contents.text('/readme.md')).toBe('# hi');
+      expect(contents.paths()).toEqual([
+        '/',
+        '/locked.txt',
+        '/notebooks',
+        '/notebooks/analysis.ipynb',
+        '/readme.md',
+      ]);
+      expect(contents.calls).not.toContainEqual(expect.stringMatching(/^delete/));
+    });
+
+    it('says where the replaced file is when it cannot be put back', async () => {
+      contents.failOn = call =>
+        call.startsWith('rename /readme.md') || call.startsWith('rename /.locked.txt')
+          ? new JupyterHubError('network', 'Connection lost')
+          : undefined;
+
+      const error = await provider
+        .rename(uri('/readme.md'), uri('/locked.txt'), { overwrite: true })
+        .catch(e => e);
+
+      const backup = contents.paths().find(path => path.startsWith('/.locked.txt.'));
+      expect(backup).toMatch(/^\/\.locked\.txt\.[0-9a-f]{8}\.replaced$/);
+      expect(contents.text(backup!)).toBe('read only');
+      expect(error).toMatchObject({ code: 'Unavailable' });
+      expect(String(error.message)).toContain(backup);
+    });
+
+    it('does nothing when renaming onto itself', async () => {
+      await provider.rename(uri('/readme.md'), uri('/readme.md'), { overwrite: true });
+      expect(contents.text('/readme.md')).toBe('# hi');
+      expect(contents.calls).toEqual([]);
     });
 
     it('reports a missing source', async () => {
@@ -225,6 +277,38 @@ describe('JupyterHubFileSystemProvider', () => {
         provider.rename(uri('/missing'), uri('/x'), { overwrite: false }),
         'FileNotFound'
       );
+    });
+  });
+
+  describe('files from another connection', () => {
+    const elsewhere = (path: string) => jupyterHubUri('other-server', path);
+
+    it('refuses to save them, so another server is never written to', async () => {
+      await expectCode(
+        provider.writeFile(elsewhere('/readme.md'), text('from server A'), {
+          create: true,
+          overwrite: true,
+        }),
+        'Unavailable'
+      );
+      expect(contents.text('/readme.md')).toBe('# hi');
+      expect(contents.calls).toEqual([]);
+    });
+
+    it('refuses every other operation too', async () => {
+      await expectCode(provider.readFile(elsewhere('/readme.md')), 'Unavailable');
+      await expectCode(provider.stat(elsewhere('/')), 'Unavailable');
+      await expectCode(provider.delete(elsewhere('/readme.md')), 'Unavailable');
+      await expectCode(
+        provider.rename(uri('/readme.md'), elsewhere('/moved.md'), { overwrite: false }),
+        'Unavailable'
+      );
+      expect(contents.calls).toEqual([]);
+    });
+
+    it('also refuses URIs without a connection, such as ones restored from 1.0.x', async () => {
+      const legacy = vscode.Uri.from({ scheme: 'jupyter-hub', path: '/readme.md' });
+      await expectCode(provider.readFile(legacy), 'Unavailable');
     });
   });
 
@@ -237,7 +321,7 @@ describe('JupyterHubFileSystemProvider', () => {
 });
 
 describe('toFileSystemError', () => {
-  const target = jupyterHubUri('/x');
+  const target = uri('/x');
 
   it.each([
     ['notFound', 'FileNotFound'],

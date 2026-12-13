@@ -50,7 +50,7 @@ describe('JupyterHubTreeDataProvider', () => {
 
   it('describes files so they open on click and use the icon theme', () => {
     const item = tree.getTreeItem({ name: 'inner #1.py', path: '/beta/inner #1.py', type: 'file' });
-    const uri = jupyterHubUri('/beta/inner #1.py');
+    const uri = jupyterHubUri(contents.connectionId(), '/beta/inner #1.py');
 
     expect(item.resourceUri).toEqual(uri);
     expect(item.id).toBe('/beta/inner #1.py');

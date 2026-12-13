@@ -57,6 +57,10 @@ export function registerCommands(
     return chosen.type === 'directory' ? chosen.path : parentContentPath(chosen.path);
   };
 
+  /** URI of a path on the current connection. */
+  const remoteUri = (path: string): vscode.Uri =>
+    jupyterHubUri(manager.connection?.connectionId() ?? '', path);
+
   const requireConnection = (): boolean => {
     if (manager.isConnected()) {
       return true;
@@ -93,7 +97,7 @@ export function registerCommands(
       return;
     }
 
-    const uri = jupyterHubUri(joinContentPath(directory, name.trim()));
+    const uri = remoteUri(joinContentPath(directory, name.trim()));
     const initial = uri.path.endsWith('.ipynb') ? EMPTY_NOTEBOOK : '';
     try {
       if (await exists(uri)) {
@@ -122,7 +126,7 @@ export function registerCommands(
       return;
     }
 
-    const uri = jupyterHubUri(joinContentPath(directory, name.trim()));
+    const uri = remoteUri(joinContentPath(directory, name.trim()));
     try {
       if (await exists(uri)) {
         void vscode.window.showErrorMessage(`${uri.path} already exists.`);
@@ -153,9 +157,9 @@ export function registerCommands(
       return;
     }
 
-    const newUri = jupyterHubUri(joinContentPath(parentContentPath(chosen.path), name.trim()));
+    const newUri = remoteUri(joinContentPath(parentContentPath(chosen.path), name.trim()));
     try {
-      await vscode.workspace.fs.rename(jupyterHubUri(chosen.path), newUri, { overwrite: false });
+      await vscode.workspace.fs.rename(remoteUri(chosen.path), newUri, { overwrite: false });
     } catch (error) {
       void vscode.window.showErrorMessage(
         `Could not rename ${chosen.path}: ${errorMessage(error)}`
@@ -179,7 +183,7 @@ export function registerCommands(
     }
 
     try {
-      await vscode.workspace.fs.delete(jupyterHubUri(chosen.path), {
+      await vscode.workspace.fs.delete(remoteUri(chosen.path), {
         recursive: true,
         useTrash: false,
       });

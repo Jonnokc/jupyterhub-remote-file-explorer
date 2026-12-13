@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import * as https from 'https';
 import * as vscode from 'vscode';
 import axios, { AxiosRequestConfig, Method } from 'axios';
@@ -24,6 +25,11 @@ export interface ContentModel {
 /** The file operations the file system provider and tree view need. */
 export interface ContentsApi {
   isActive(): boolean;
+  /**
+   * Identifies the hub, user and server this connection talks to. File URIs
+   * carry it, so an editor opened on one server never writes to another.
+   */
+  connectionId(): string;
   /** Metadata only, without the file body */
   getMetadata(path: string): Promise<ContentModel>;
   listDirectory(path: string): Promise<ContentModel[]>;
@@ -174,6 +180,11 @@ export class JupyterHubConnection implements ContentsApi, vscode.Disposable {
 
   isActive(): boolean {
     return this.connected;
+  }
+
+  connectionId(): string {
+    const target = this.server?.baseUrl ?? `${this.hubUrl}/`;
+    return createHash('sha256').update(target).digest('hex').slice(0, 16);
   }
 
   getServerInfo(): { hubUrl: string; username?: string; serverName?: string } {

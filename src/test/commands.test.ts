@@ -24,7 +24,10 @@ describe('commands', () => {
       return new vscode.Disposable(() => undefined);
     });
 
-    const manager = { isConnected: () => connected } as unknown as ConnectionManager;
+    const manager = {
+      isConnected: () => connected,
+      connection: { connectionId: () => 'server-1' },
+    } as unknown as ConnectionManager;
     const tree = { refresh: jest.fn() } as unknown as JupyterHubTreeDataProvider;
     const treeView = {
       get selection() {
@@ -56,6 +59,7 @@ describe('commands', () => {
 
       const [uri, bytes] = fs.writeFile.mock.calls[0];
       expect(uri.path).toBe('/work/analysis.ipynb');
+      expect(uri.authority).toBe('server-1');
       expect(Buffer.from(bytes).toString()).toBe(EMPTY_NOTEBOOK);
       expect(JSON.parse(EMPTY_NOTEBOOK).nbformat).toBe(4);
       expect(vscode.commands.executeCommand).toHaveBeenCalledWith('vscode.open', uri);
@@ -127,6 +131,7 @@ describe('commands', () => {
       '/docs/summary.md',
       { overwrite: false },
     ]);
+    expect([from.authority, to.authority]).toEqual(['server-1', 'server-1']);
   });
 
   it('deletes only after confirmation', async () => {

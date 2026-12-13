@@ -33,7 +33,7 @@ export class JupyterHubTreeDataProvider implements vscode.TreeDataProvider<FileE
 
   getTreeItem(entry: FileEntry): vscode.TreeItem {
     const isDirectory = entry.type === 'directory';
-    const uri = jupyterHubUri(entry.path);
+    const uri = jupyterHubUri(this.getConnection()?.connectionId() ?? '', entry.path);
     const item = new vscode.TreeItem(
       uri,
       isDirectory ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None

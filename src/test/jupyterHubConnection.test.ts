@@ -119,6 +119,22 @@ describe('JupyterHubConnection (request details)', () => {
     expect(lastConfig().url).toBe(`${HUB}/user/alice/gpu/api/contents`);
   });
 
+  it('identifies each server it talks to, the same way every time', async () => {
+    const connectTo = async (server: string) => {
+      request.mockResolvedValueOnce(
+        ok({ name: 'alice', servers: { [server]: { ready: true, url: `/user/alice/${server}` } } })
+      );
+      const connection = new JupyterHubConnection({ hubUrl: HUB, token: TOKEN });
+      await connection.connect();
+      return connection.connectionId();
+    };
+
+    const gpu = await connectTo('gpu');
+    expect(gpu).toMatch(/^[0-9a-f]{16}$/);
+    expect(await connectTo('gpu')).toBe(gpu);
+    expect(await connectTo('cpu')).not.toBe(gpu);
+  });
+
   it('returns the running servers when it needs the user to choose', async () => {
     request.mockResolvedValueOnce(
       ok({
