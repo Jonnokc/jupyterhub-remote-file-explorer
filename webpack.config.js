@@ -3,7 +3,6 @@
 'use strict';
 
 const path = require('path');
-const glob = require('glob');
 
 //@ts-check
 /** @typedef {import('webpack').Configuration} WebpackConfig **/

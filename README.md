@@ -4,12 +4,13 @@ A Visual Studio Code extension that replicates PyCharm's functionality for inter
 
 ## Features
 
-- Connect to a remote JupyterHub server using credentials
-- Save and manage multiple JupyterHub server connections
-- Display remote files and folders in a tree view
-- Open and edit remote files directly in VS Code
-- Create, rename, and delete files and folders
-- Secure credential storage
+- Connect to a JupyterHub server with an API token
+- Save and manage several JupyterHub connections
+- Browse remote files and folders in a tree view
+- Open and edit remote files and notebooks directly in VS Code
+- Create, rename and delete files and folders
+- Works with JupyterHub named servers
+- Tokens are kept in your operating system's credential store
 
 ## How to Use
 
@@ -23,92 +24,86 @@ To use this extension, you'll need an API token from your JupyterHub server:
 4. Generate a new API token
 5. Copy the token for use with the extension
 
+The token needs access to your user and your servers. A token created on the Token page with the default settings works.
+
 ### Connecting to JupyterHub
 
-1. Open the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P` on macOS)
-2. Type "JupyterHub: Connect" and select the command
-3. You'll see a dropdown list of your saved connections, or you can create a new one
-4. For new connections:
-   - Enter a name for the connection
-   - Enter your JupyterHub server URL (e.g., `https://your-jupyterhub-server.com`)
+1. Open the JupyterHub Explorer view in the Explorer sidebar and click **Connect to JupyterHub**. You can also run "JupyterHub: Connect to JupyterHub" from the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P` on macOS).
+2. Pick a saved connection, or choose **New connection**.
+3. For a new connection:
+   - Enter your JupyterHub address, for example `https://your-jupyterhub-server.com`. You can paste any hub page, like `.../hub/home`.
    - Enter your API token
-   - Choose whether to save this connection for future use
+   - Give the connection a name
+   - Choose whether to save it for next time
 
-The extension saves your connections so you can quickly select them from a dropdown when connecting, without needing to re-enter credentials each time.
+Your Jupyter server needs to be running. If it isn't, the extension offers to open JupyterHub so you can start it.
+
+### Named Servers
+
+If you run more than one server, the extension asks which one to use the first time and remembers the choice for that connection. If only one server is running, it uses that one.
+
+To switch to another server later, run "JupyterHub: Manage Saved Connections", pick the connection and choose **Choose Server**.
 
 ### Managing Saved Connections
 
-You can manage your saved connections:
-
 1. Open the Command Palette
-2. Type "JupyterHub: Manage Saved Connections"
-3. Select a connection from the list
-4. Choose to connect to it or forget (delete) it
+2. Run "JupyterHub: Manage Saved Connections"
+3. Select a connection
+4. Choose **Connect**, **Choose Server**, **Update Token** or **Forget**
 
 ### Credential Management
 
-JupyterHub tokens can expire or become invalid over time. This extension will:
+Tokens can expire or be revoked. When the hub rejects your token, the extension tells you once and asks for a new one. Your saved connection stays in place.
 
-- Automatically detect when credentials become invalid
-- Prompt you to update your credentials when needed
-- Provide status information about your connection in the status bar
+To change a token yourself, run "JupyterHub: Update API Token". To remove a saved connection and its token, run "JupyterHub: Forget Saved Connection".
 
-To manually update your credentials:
-
-- Click on the JupyterHub status indicator in the status bar
-- Select "Update Credentials" from the menu
-- Or use the "JupyterHub: Update Credentials" command from the Command Palette
+Click the JupyterHub item in the status bar to see what you are connected to.
 
 ### Working with Remote Files
 
 Once connected:
 
-1. The JupyterHub Explorer view will appear in the Explorer sidebar
-2. Browse the remote file system by expanding directories
-3. Click on a file to open it in the editor
-4. Edit files as you would with local files
-5. Save changes to update the remote file
+1. Browse the remote file system in the JupyterHub Explorer view
+2. Click on a file to open it in the editor
+3. Edit and save as you would with a local file
 
 ### File Operations
 
-- **Creating files/folders**:
-  - Click the "New File" or "New Folder" buttons in the explorer view
-  - Right-click on a folder and select "New File" or "New Folder"
-  
-- **Deleting items**:
-  - Right-click on an item and select "Delete"
-  
-- **Refreshing the view**:
-  - Click the "Refresh" button in the explorer view
+- **New file or folder**: use the buttons at the top of the view, or right-click a folder. New notebooks (`.ipynb`) start as a valid empty notebook.
+- **Rename**: right-click an item and select "Rename...".
+- **Delete**: right-click an item and select "Delete", or use the trash icon. You are asked to confirm first.
+- **Refresh**: click the "Refresh" button in the view.
+
+## Security
+
+- Tokens are stored with VS Code's secret storage, which uses your operating system's credential store. Connections saved by version 1.0.x had their tokens in plain text in VS Code's state. Version 1.1.0 moves them into secret storage the first time it starts.
+- The extension only sends your token to the hub you entered. It does not follow redirects, and it only uses a server address on the same host as the hub.
+- Use an `https://` address. The extension warns you before sending a token over plain HTTP to another machine.
+- If your hub uses a certificate from your organisation's own certificate authority, add that CA to your operating system's trust store. VS Code picks it up automatically.
+- Logs are written to the "JupyterHub" output channel. They never include your token.
 
 ## Requirements
 
-- VS Code 1.99.0 or higher
-- A running JupyterHub server with accessible API
-- Valid JupyterHub credentials with an API token
+- VS Code 1.96.0 or higher
+- A JupyterHub server with its REST API reachable from your machine
+- A JupyterHub API token
 
 ## Extension Settings
 
 This extension contributes the following settings:
 
-- `jupyterhub.autoConnect`: Enable/disable automatic connection to the last used JupyterHub server on startup (disabled by default)
-- `jupyterhub.connectionTimeout`: Timeout in milliseconds for JupyterHub server connections (default: 10000)
-- `jupyterhub.allowSelfSignedCertificates`: Allow connections to servers with self-signed or invalid SSL certificates (disabled by default)
+- `jupyterhub.autoConnect`: Reconnect to the last used server when VS Code starts (off by default)
+- `jupyterhub.connectionTimeout`: Timeout in milliseconds for requests to the server (default 10000)
+- `jupyterhub.allowSelfSignedCertificates`: Accept self-signed or invalid TLS certificates (off by default). This turns off certificate checks for this extension, so anyone on the network between you and the hub could read your token. Prefer adding your CA to the trust store. It can only be set in user or remote settings, never by a workspace.
 
 ## Known Limitations
 
-- Watch functionality for real-time updates is limited by JupyterHub API
+- JupyterHub has no change notifications, so files changed on the server show up after a refresh.
+- Hubs that serve user servers from subdomains (`subdomain_host`) are not supported yet.
 
 ## Release Notes
 
-### 1.0.4
-
-Initial release with:
-
-- Connection to JupyterHub servers
-- File system explorer
-- Basic file operations (create, edit, delete)
-- Support for self-signed certificates
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Contributing
 
@@ -116,4 +111,4 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## License
 
-This extension is licensed under the [MIT License](LICENSE.md).
+This extension is licensed under the [MIT License](LICENSE).

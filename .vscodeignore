@@ -1,36 +1,11 @@
-# Source code
-.eslintrc.json
-.eslintrc.js
-.jshintrc
-.vscode/**
-.vscode-test/**
-.gitignore
-src/**
-out/**
-node_modules/**
-tsconfig.json
-webpack.config.js
-jest.config.js
-**/*.ts
-**/*.map
-yarn.lock
-npm-debug.log
-**/*.eslintrc.json
-**/*.eslintrc.js
+# Only dist/, images/, README.md, CHANGELOG.md, LICENSE and package.json ship.
+# Runtime dependencies are bundled into dist/ by webpack.
 
-# Tests
-**/test/**
-**/tests/**
-**/__tests__/**
-**/*.spec.*
-**/*.test.*
-
-# Include dist folder
-!dist/**
-!node_modules/**
-
-# Include necessary docs
+**
+!dist/extension.js
+!dist/extension.js.LICENSE.txt
+!images/icon.png
 !README.md
-!LICENSE
 !CHANGELOG.md
+!LICENSE
 !package.json
